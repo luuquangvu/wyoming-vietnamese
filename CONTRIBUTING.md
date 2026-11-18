@@ -43,6 +43,17 @@ uv run --locked tools/validate.py
 
 Validation checks dependency alignment, Ruff, Ty, Pyright, Interrogate, Tally, Prettier, and the full pytest suite. It passes only when the output contains `VALIDATION_SUCCESS`; Ruff, Tally, and Prettier may modify files, so review the diff afterward.
 
+Real ZeroTTS integration tests are opt-in because they load the actual GGUF model, voice pack, ONNX codec, and native library:
+
+```bash
+WYOMING_VIETNAMESE_RUN_ZEROTTS_INTEGRATION=1 \
+uv run --locked pytest tests/test_zerotts_integration.py -q -n0 --no-cov
+```
+
+By default the test looks for `scratch/models` and `scratch/lib/**/libzerotts.so`. Override them with `WYOMING_VIETNAMESE_ZEROTTS_ASSETS`, `WYOMING_VIETNAMESE_ZEROTTS_LIB`, and `WYOMING_VIETNAMESE_ZEROTTS_GGUF`.
+
+These tests are opt-in and are not part of the default CI validation; run them locally or in a dedicated environment. If the run is enabled but the model, voice pack, codec, or native library is missing, the test fails with a message naming the missing location instead of silently skipping.
+
 When changing the Dockerfile, Compose files, model download logic, or bundled runtime assets, also verify that the image builds and starts locally:
 
 ```bash
