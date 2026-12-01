@@ -1214,7 +1214,11 @@ def _trailing_quote_attachment(text: str, run_start: int, run_end: int, context:
     prefix = context + text[:run_start]
     prefix_context, window = _window_with_context(prefix, _WRAPPER_TRACK_MAX_CHARS + 1)
     starts = _unclosed_wrapper_starts(window, prefix_context)
-    stack = [window[position] for position in starts]
+    stack = [
+        window[position]
+        for position in starts
+        if len(window) - position <= _WRAPPER_TRACK_MAX_CHARS
+    ]
     attached = 0
     # The final quote opens the next word, while earlier quotes may be closers.
     for position in range(run_start, run_end - 1):

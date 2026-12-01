@@ -4516,6 +4516,22 @@ def test_trailing_quote_attachment_bounds_the_prefix_scan(
     assert max(scanned_lengths) <= 41
 
 
+def test_trailing_quote_attachment_excludes_an_opener_past_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test a quote run ignores an opener older than the tracking cap."""
+    monkeypatch.setattr("wyoming_vietnamese.tts._WRAPPER_TRACK_MAX_CHARS", 10)
+    expired = '"' + "x" * 8 + '. ""Goodbye!'
+    detector = StreamClauseDetector()
+    assert detector.add_chunk_with_separators(expired) == [('"xxxxxxxx.', " ")]
+    assert detector.finish_with_separators() == [('""Goodbye!', "")]
+
+    at_cap = '"' + "x" * 7 + '. ""Goodbye!'
+    detector = StreamClauseDetector()
+    assert detector.add_chunk_with_separators(at_cap) == [('"xxxxxxx. "', "")]
+    assert detector.finish_with_separators() == [('"Goodbye!', "")]
+
+
 def test_stream_clause_detector_keeps_a_quote_before_a_bracket_with_the_bracket() -> None:
     """Test a quote before an opening bracket starts a span that includes the bracket."""
     detector = StreamClauseDetector()
