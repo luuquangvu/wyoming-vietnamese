@@ -50,17 +50,24 @@ def _asset_root() -> Path:
     return Path(__file__).resolve().parent.parent / "scratch" / "models"
 
 
-def _native_library(assets: Path) -> Path | None:
-    """Return the configured native library or the first available candidate nearby."""
+def _lib_root() -> Path:
+    """Return the default native library directory for integration assets."""
+    return Path(__file__).resolve().parent.parent / "scratch" / "lib"
+
+
+def _native_library(lib_root: Path | None = None) -> Path | None:
+    """Return the configured native library or the first available candidate."""
     if configured := os.environ.get(_LIB_ENV):
         candidate = Path(configured)
         return candidate if candidate.is_file() else None
-    lib_root = assets.parent / "lib"
-    for _variant, candidate in get_zerotts_candidate_lib_paths(base_dir=lib_root):
-        if candidate.is_file() and candidate.is_relative_to(lib_root):
+    root = _lib_root() if lib_root is None else lib_root
+    for _variant, candidate in get_zerotts_candidate_lib_paths(base_dir=root):
+        if candidate.is_file() and candidate.is_relative_to(root):
             return candidate
     # Keep the documented search for plain libraries and custom subdirectories.
-    candidates = sorted(lib_root.glob("**/libzerotts.so"))
+    candidates = sorted(
+        candidate for candidate in root.glob("**/libzerotts.so") if candidate.is_file()
+    )
     return candidates[0] if candidates else None
 
 
@@ -84,14 +91,14 @@ def _required_assets() -> tuple[Path, Path, Path]:
     assets = _asset_root()
     if not assets.is_dir():
         pytest.fail(f"real ZeroTTS asset directory is missing: {assets}")
-    library = _native_library(assets)
+    library = _native_library()
     if library is None:
         configured_lib = os.environ.get(_LIB_ENV)
         if configured_lib:
             pytest.fail(f"configured ZeroTTS native library is missing: {configured_lib}")
         pytest.fail(
             "real ZeroTTS native library is missing; set "
-            f"{_LIB_ENV} or place libzerotts.so under {assets.parent / 'lib'}"
+            f"{_LIB_ENV} or place libzerotts.so under {_lib_root()}"
         )
     gguf = _gguf_path(assets)
     if gguf is None:
@@ -112,12 +119,33 @@ def test_native_library_falls_back_to_documented_glob(
 ) -> None:
     """Test plain and nested libraries under scratch/lib remain discoverable."""
     monkeypatch.delenv(_LIB_ENV, raising=False)
-    library = tmp_path / "lib" / relative
+    lib_root = tmp_path / "lib"
+    library = lib_root / relative
     library.parent.mkdir(parents=True)
     library.write_bytes(b"library")
-    assets = tmp_path / "models"
-    assets.mkdir()
-    assert _native_library(assets) == library
+    assert _native_library(lib_root) == library
+
+
+def test_native_library_fallback_skips_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a directory named like a library does not hide a usable file."""
+    monkeypatch.delenv(_LIB_ENV, raising=False)
+    lib_root = tmp_path / "lib"
+    (lib_root / "aaa" / "libzerotts.so").mkdir(parents=True)
+    library = lib_root / "zzz" / "libzerotts.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"library")
+    assert _native_library(lib_root) == library
+
+
+def test_native_library_default_search_ignores_assets_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the default library root stays under the repository."""
+    monkeypatch.delenv(_LIB_ENV, raising=False)
+    monkeypatch.setenv(_ASSETS_ENV, str(tmp_path / "models"))
+    assert _lib_root() == Path(__file__).resolve().parent.parent / "scratch" / "lib"
 
 
 @pytest.fixture(params=[True, False], ids=["pipelined", "sequential"])

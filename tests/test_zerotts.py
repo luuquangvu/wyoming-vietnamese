@@ -1604,6 +1604,18 @@ def test_zerotts_engine_generate_code_frames_skips_frame_after_cancellation(
     fake_cdll.zerotts_advance.assert_not_called()
 
 
+def test_zerotts_engine_generate_code_frames_ends_when_shutdown_detaches_context(
+    tmp_path: Path,
+) -> None:
+    """Test cancellation after the initial check ends generation without an error."""
+    engine, _, _, _ = _setup_engine_fixture(tmp_path)
+    stop_event = _CancelAfterChecksEvent()
+    engine._ctx = None
+
+    assert list(engine._generate_code_frames(stop_event)) == []
+    assert stop_event.checks == 2
+
+
 def test_zerotts_engine_begin_failure(tmp_path: Path) -> None:
     """Test zerotts_begin non-zero return raises RuntimeError."""
     engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
@@ -1714,6 +1726,20 @@ class _InterruptAfterPublishEvent(threading.Event):
         if type(self).interrupt_next:
             type(self).interrupt_next = False
             raise KeyboardInterrupt("interrupt after start")
+
+
+class _CancelAfterChecksEvent(threading.Event):
+    """Event that reports cancellation only after the initial check."""
+
+    def __init__(self) -> None:
+        """Initialize an uncancelled event with no checks recorded."""
+        super().__init__()
+        self.checks = 0
+
+    def is_set(self) -> bool:
+        """Report cancellation from the second check onward."""
+        self.checks += 1
+        return self.checks > 1
 
 
 class _ArmInterruptAfterStartThread(threading.Thread):

@@ -4450,11 +4450,35 @@ def test_stream_clause_detector_emits_after_a_mixed_quote_run() -> None:
     text = "Anh nói \"'Hello.''Goodbye!'\" xong."
     detector = StreamClauseDetector()
     assert detector.add_chunk_with_separators(text) == [
-        ("Anh nói \"'Hello.", ""),
-        ("''Goodbye!'\"", " "),
+        ("Anh nói \"'Hello.'", ""),
+        ("'Goodbye!'\"", " "),
         ("xong.", ""),
     ]
     assert detector.finish_with_separators() == []
+
+
+def test_scan_trailing_wrappers_reads_a_quote_run_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test a long trailing quote run is classified without a per-quote rescan."""
+    import wyoming_vietnamese.tts as tts_module
+
+    calls = 0
+    real_starts_word = tts_module._quote_starts_word
+
+    def count_starts_word(text: str, index: int) -> bool:
+        nonlocal calls
+        calls += 1
+        return real_starts_word(text, index)
+
+    monkeypatch.setattr(tts_module, "_quote_starts_word", count_starts_word)
+    text = "Chào." + "'" * 500 + " Tiếp."
+    delimiter_end = len("Chào.")
+    detector = StreamClauseDetector()
+    assert detector._scan_trailing_wrappers(text, delimiter_end, delimiter_end) == (
+        text.index(" ") + 1
+    )
+    assert calls == 1
 
 
 def test_stream_clause_detector_keeps_a_quote_before_a_bracket_with_the_bracket() -> None:

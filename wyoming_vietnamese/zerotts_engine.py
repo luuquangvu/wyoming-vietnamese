@@ -1635,6 +1635,10 @@ class ZeroTtsGgmlEngine:
             return
         ctx = self._ctx
         if ctx is None:
+            if stop_event is not None and stop_event.is_set():
+                # Shutdown detached the context after the initial cancellation
+                # check, so end the iterator cleanly instead of reporting an error.
+                return
             raise RuntimeError("ZeroTTS GGML context is closed")
 
         codes_buf = (ctypes.c_int32 * k)()

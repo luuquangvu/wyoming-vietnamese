@@ -1202,6 +1202,23 @@ def _unclosed_wrapper_starts(text: str, context: str = "") -> list[int]:
     return [pos for _, pos in stack]
 
 
+def _trailing_quote_attachment(text: str, run_start: int, run_end: int) -> int:
+    """Return how many leading quotes of an opening run still close wrappers."""
+    if run_end - run_start <= 1:
+        return 0
+    stack = [(text[position], position) for position in _unclosed_wrapper_starts(text[:run_start])]
+    attached = 0
+    # The final quote opens the next word, while earlier quotes may be closers.
+    for position in range(run_start, run_end - 1):
+        quote = text[position]
+        if stack and stack[-1][0] == quote and not _measurement_quote_stays_open(text, position):
+            stack.pop()
+            attached += 1
+            continue
+        break
+    return attached
+
+
 def _window_with_context(text: str, limit: int) -> tuple[str, str]:
     """Return a trailing window and the word immediately before it.
 
@@ -1493,9 +1510,19 @@ class StreamClauseDetector:
                 continue
             if char not in _TRAILING_WRAPPER_CHARS:
                 break
-            if char in _AMBIGUOUS_WRAPPER_CHARS and _quote_starts_word(window, scan_pos):
-                # A quote after a boundary starts the next sentence instead.
-                break
+            if char in _AMBIGUOUS_WRAPPER_CHARS:
+                run_end = _quote_run_end(window, scan_pos)
+                if _quote_starts_word(window, scan_pos):
+                    # Keep only the run's closing prefix with the current sentence;
+                    # the remaining quote opens the next word.
+                    attached = _trailing_quote_attachment(window, scan_pos, run_end)
+                    scan_pos += attached
+                    wrapper_end = scan_pos
+                    break
+                # A closing run belongs entirely to the preceding sentence.
+                scan_pos = run_end
+                wrapper_end = scan_pos
+                continue
             scan_pos += 1
             wrapper_end = scan_pos
         if wrapper_end == delimiter_end:
