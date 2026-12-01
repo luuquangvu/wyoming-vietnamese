@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,6 +73,8 @@ _ZEROTTS_BUILD_TIMEOUT_SECONDS: Final[float] = 1800.0
 _PROCESS_TERMINATION_TIMEOUT_SECONDS: Final[float] = 5.0
 _SIGKILL_GRACE_PERIOD_SECONDS: Final[float] = 15.0
 _WORKER_SHUTDOWN_TIMEOUT_SECONDS: Final[float] = 2.0
+# Short wait slice so a cancelled stream stops observing another worker promptly.
+_BUSY_WAIT_SLICE_SECONDS: Final[float] = 0.1
 
 
 class _ZeroTtsTokenizer(Protocol):
@@ -130,6 +133,194 @@ class _ZeroTtsTimings:
     frame_ms: float
     advance_ms: float
     frame_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingContextCleanup:
+    """Native context detached from a worker whose cleanup must be deferred."""
+
+    ctx: ctypes.c_void_p
+    worker: threading.Thread
+    done: threading.Event | None
+
+
+class _ContextLease:
+    """Single authoritative state for native context ownership and cleanup."""
+
+    def __init__(self) -> None:
+        """Create an idle lease with its own synchronization."""
+        self.lock = threading.Lock()
+        self.owner: object | None = None
+        self.worker: threading.Thread | None = None
+        self.done: threading.Event | None = None
+        self.session: weakref.ReferenceType[_ZeroTtsDeferredStream] | None = None
+        self.session_owner: object | None = None
+        self.pending_cleanup: _PendingContextCleanup | None = None
+        self.cleanup_thread: threading.Thread | None = None
+        self.abandoned: list[_ZeroTtsDeferredStream] = []
+        self.abandoned_lock = threading.Lock()
+        self.shutting_down = False
+
+    def retain_abandoned(self, session: _ZeroTtsDeferredStream) -> None:
+        """Queue an abandoned session for a later cleanup attempt."""
+        with self.abandoned_lock:
+            self.abandoned.append(session)
+
+    def take_abandoned(self) -> list[_ZeroTtsDeferredStream]:
+        """Remove and return the abandoned sessions for one drain pass."""
+        with self.abandoned_lock:
+            pending = self.abandoned
+            self.abandoned = []
+        return pending
+
+
+class _ZeroTtsDeferredStream(Iterator[np.ndarray]):
+    """Start a native ZeroTTS session only when iteration begins."""
+
+    def __init__(
+        self,
+        engine: ZeroTtsGgmlEngine,
+        text: str,
+        voice: str | None,
+        seed: int | None,
+    ) -> None:
+        """Store the pending synthesis request."""
+        self._engine = engine
+        self._text = text
+        self._voice = voice
+        self._seed = seed
+        self._iterator: Iterator[np.ndarray] | None = None
+        self._empty_text = False
+        self._closed = False
+        # Tracks a started session that still owns a native reservation.
+        self._session_active = False
+        # Stable token that identifies this stream's context reservation.
+        self._owner = object()
+        # Stops an active next() before close() takes the lock.
+        self._stop_event = threading.Event()
+        # close() may run on another thread; serialize it against preparation,
+        # iteration, and assignment so no audio is yielded after it returns.
+        self._lock = threading.RLock()
+
+    @property
+    def empty_text(self) -> bool:
+        """Return whether preparation found no body tokens."""
+        return self._empty_text
+
+    def __iter__(self) -> _ZeroTtsDeferredStream:
+        """Return this iterator."""
+        return self
+
+    def __next__(self) -> np.ndarray:
+        """Prepare the native session on the first step."""
+        with self._lock:
+            if self._closed:
+                raise StopIteration
+            if self._iterator is None:
+                # Record an exhausted iterator before preparation so a failed or
+                # interrupted first step cannot leave the stream retryable.
+                self._iterator = iter(())
+                engine = self._engine
+                reservation_done = None
+                prepared = False
+                try:
+                    # Reserve the context before preparation starts so a later
+                    # chunk cannot begin a second session in the gap.
+                    reservation_done = engine._prepare_synthesis_session(
+                        self._text,
+                        self._voice,
+                        self._seed,
+                        owner=self._owner,
+                        stop_event=self._stop_event,
+                    )
+                    prepared = True
+                    if reservation_done is None:
+                        self._empty_text = True
+                    else:
+                        if self._closed or self._stop_event.is_set():
+                            raise StopIteration
+                        if not engine._register_busy_session(self):
+                            # Shutdown detached the reservation while startup ran.
+                            raise StopIteration
+                        iterator = self._engine._infer_stream_session(
+                            self._text, self._stop_event, self._owner, reservation_done
+                        )
+                        self._iterator = iterator
+                        self._session_active = True
+                except BaseException:
+                    if not prepared:
+                        engine._release_context(self._owner)
+                    elif not self._session_active and reservation_done is not None:
+                        # The generator never took ownership; make the stream
+                        # non-retryable and complete the reservation so later
+                        # synthesis cannot observe a stale busy worker.
+                        self._iterator = iter(())
+                        reservation_done.set()
+                        engine._unregister_busy_session(self)
+                        engine._release_context(self._owner, force=True)
+                        engine._claim_pending_context()
+                    raise
+            try:
+                chunk = next(self._iterator)
+            except BaseException:
+                self._session_active = False
+                self._engine._unregister_busy_session(self)
+                raise
+            if self._closed or self._stop_event.is_set():
+                # Finish the session before releasing the lock for close().
+                close = getattr(self._iterator, "close", None)
+                if callable(close):
+                    close()
+                self._engine._unregister_busy_session(self)
+                self._session_active = False
+                raise StopIteration
+            return chunk
+
+    def request_stop(self) -> None:
+        """Signal an active next() to stop without waiting for its lock."""
+        self._closed = True
+        self._stop_event.set()
+
+    def close(self) -> bool:
+        """Stop iteration and close any session that was started.
+
+        Returns:
+            True when the session lock was acquired and cleanup finished;
+            False when an active next() still owns the session.
+        """
+        # Signal first so an active next() can stop and release the lock.
+        self.request_stop()
+        if not self._lock.acquire(timeout=_WORKER_SHUTDOWN_TIMEOUT_SECONDS):
+            # next() is still in a native call; it closes the session when it returns.
+            return False
+        try:
+            iterator = self._iterator
+            if iterator is not None:
+                close = getattr(iterator, "close", None)
+                if callable(close):
+                    close()
+        finally:
+            try:
+                # Release ownership even when closing the decoder raises.
+                self._engine._unregister_busy_session(self)
+                self._engine._release_context(self._owner)
+            finally:
+                self._session_active = False
+                self._lock.release()
+        return True
+
+    def __del__(self) -> None:
+        """Hand off cleanup for a session abandoned without an explicit close."""
+        with contextlib.suppress(Exception):
+            self._finalize()
+
+    def _finalize(self) -> None:
+        """Stop iteration and schedule close without acquiring engine locks inline."""
+        self.request_stop()
+        if not self._session_active:
+            # An unstarted or already finished stream owes no reservation cleanup.
+            return
+        self._engine._schedule_stream_finalize(self)
 
 
 def _get_variant_fallback_order(optimal_variant: str) -> list[str]:
@@ -1045,8 +1236,10 @@ class ZeroTtsGgmlEngine:
         self.model_dir: Path = model_dir
         self.gguf_path: Path = gguf_path
         self._ctx: ctypes.c_void_p | None = None
-        self._busy_worker: threading.Thread | None = None
-        self._cleanup_thread: threading.Thread | None = None
+        # All native-context ownership and cleanup state lives here. The
+        # underscore properties below are compatibility views for existing
+        # call sites and tests; they must not introduce separate storage.
+        self._lease = _ContextLease()
         self._timing_baseline: _ZeroTtsTimings | None = None
 
         self._lib = resolve_zerotts_ggml_lib(custom_lib_path)
@@ -1097,6 +1290,101 @@ class ZeroTtsGgmlEngine:
         except Exception:
             self.close()
             raise
+
+    @property
+    def _busy_lock(self) -> threading.Lock:
+        """Return the lease lock used to serialize ownership transitions."""
+        return self._lease.lock
+
+    @property
+    def _busy_worker(self) -> threading.Thread | None:
+        """Return the worker that currently owns native context access."""
+        return self._lease.worker
+
+    @_busy_worker.setter
+    def _busy_worker(self, value: threading.Thread | None) -> None:
+        """Replace the owning worker in the lease."""
+        self._lease.worker = value
+
+    @property
+    def _busy_done(self) -> threading.Event | None:
+        """Return the completion event for the current reservation."""
+        return self._lease.done
+
+    @_busy_done.setter
+    def _busy_done(self, value: threading.Event | None) -> None:
+        """Replace the reservation completion event in the lease."""
+        self._lease.done = value
+
+    @property
+    def _busy_owner(self) -> object | None:
+        """Return the token that currently owns the native context."""
+        return self._lease.owner
+
+    @_busy_owner.setter
+    def _busy_owner(self, value: object | None) -> None:
+        """Replace the reservation owner token in the lease."""
+        self._lease.owner = value
+
+    @property
+    def _shutting_down(self) -> bool:
+        """Return whether the lease has entered shutdown."""
+        return self._lease.shutting_down
+
+    @_shutting_down.setter
+    def _shutting_down(self, value: bool) -> None:
+        """Record shutdown state in the lease."""
+        self._lease.shutting_down = value
+
+    @property
+    def _busy_session(self) -> weakref.ReferenceType[_ZeroTtsDeferredStream] | None:
+        """Return the weakly tracked streaming session, if any."""
+        return self._lease.session
+
+    @_busy_session.setter
+    def _busy_session(self, value: weakref.ReferenceType[_ZeroTtsDeferredStream] | None) -> None:
+        """Replace the weakly tracked streaming session in the lease."""
+        self._lease.session = value
+
+    @property
+    def _busy_session_owner(self) -> object | None:
+        """Return the owner token of the tracked streaming session."""
+        return self._lease.session_owner
+
+    @_busy_session_owner.setter
+    def _busy_session_owner(self, value: object | None) -> None:
+        """Replace the tracked session's owner token in the lease."""
+        self._lease.session_owner = value
+
+    @property
+    def _pending_cleanup(self) -> _PendingContextCleanup | None:
+        """Return the detached context awaiting deferred cleanup."""
+        return self._lease.pending_cleanup
+
+    @_pending_cleanup.setter
+    def _pending_cleanup(self, value: _PendingContextCleanup | None) -> None:
+        """Replace the detached context record in the lease."""
+        self._lease.pending_cleanup = value
+
+    @property
+    def _cleanup_thread(self) -> threading.Thread | None:
+        """Return the deferred-cleanup thread tracked by the lease."""
+        return self._lease.cleanup_thread
+
+    @_cleanup_thread.setter
+    def _cleanup_thread(self, value: threading.Thread | None) -> None:
+        """Replace the deferred-cleanup thread in the lease."""
+        self._lease.cleanup_thread = value
+
+    @property
+    def _abandoned_streams(self) -> list[_ZeroTtsDeferredStream]:
+        """Return the abandoned streams retained by the lease."""
+        return self._lease.abandoned
+
+    @property
+    def _abandoned_lock(self) -> threading.Lock:
+        """Return the lease's abandoned-stream queue lock."""
+        return self._lease.abandoned_lock
 
     def _init_neural_codec(self, model_dir: Path) -> MossCodecDecoder:
         """Initialize the MOSS neural codec decoder.
@@ -1265,6 +1553,8 @@ class ZeroTtsGgmlEngine:
         forbid_eoa: bool,
         codes_buf: ctypes.Array[ctypes.c_int32],
         is_eoa: ctypes.c_int,
+        *,
+        ctx: ctypes.c_void_p | None = None,
     ) -> None:
         """Execute a single native GGML frame generation step.
 
@@ -1273,6 +1563,7 @@ class ZeroTtsGgmlEngine:
             forbid_eoa: Flag indicating whether end-of-audio is disallowed.
             codes_buf: Ctypes array buffer to store codebook tokens.
             is_eoa: Ctypes integer flag indicating whether end-of-audio was emitted.
+            ctx: Optional context captured when the session started.
 
         Raises:
             RuntimeError: If zerotts_frame returns non-zero.
@@ -1281,7 +1572,7 @@ class ZeroTtsGgmlEngine:
         self._rng.random(out=self._au_buf, dtype=np.float32)
 
         rc = self._lib.zerotts_frame(
-            self._ctx,
+            self._ctx if ctx is None else ctx,
             forbid_eoa,
             ctypes.byref(self._sp),
             cu,
@@ -1338,6 +1629,18 @@ class ZeroTtsGgmlEngine:
         max_frames = int(ZeroTtsLimit.MAX_FRAMES)
         eoa_extra = 1
 
+        if stop_event is not None and stop_event.is_set():
+            # A cancelled consumer ends the iterator cleanly even if shutdown has
+            # already detached and cleared the native context.
+            return
+        ctx = self._ctx
+        if ctx is None:
+            if stop_event is not None and stop_event.is_set():
+                # Shutdown detached the context after the initial cancellation
+                # check, so end the iterator cleanly instead of reporting an error.
+                return
+            raise RuntimeError("ZeroTTS GGML context is closed")
+
         codes_buf = (ctypes.c_int32 * k)()
         is_eoa = ctypes.c_int(0)
         tail_left = -1
@@ -1347,9 +1650,12 @@ class ZeroTtsGgmlEngine:
             if stop_event is not None and stop_event.is_set():
                 break
             forbid_eoa = (t < min_frames) or (tail_left >= 0)
-            self._execute_frame_step(t, forbid_eoa, codes_buf, is_eoa)
+            self._execute_frame_step(t, forbid_eoa, codes_buf, is_eoa, ctx=ctx)
             self._zero_residual_codebooks(codes_buf, self.max_codebooks, k)
 
+            if stop_event is not None and stop_event.is_set():
+                # Cancellation arrived during the native step; do not emit its frame.
+                break
             yield np.frombuffer(codes_buf, dtype=np.int32).copy()
 
             if stop_event is not None and stop_event.is_set():
@@ -1362,7 +1668,7 @@ class ZeroTtsGgmlEngine:
                 reached_eoa = True
                 break
 
-            rc = self._lib.zerotts_advance(self._ctx, codes_buf, t)
+            rc = self._lib.zerotts_advance(ctx, codes_buf, t)
             if rc != 0:
                 raise RuntimeError(f"zerotts_advance failed at step {t}")
 
@@ -1377,7 +1683,7 @@ class ZeroTtsGgmlEngine:
         *,
         voice: str | None = None,
         seed: int | None = None,
-    ) -> Iterator[np.ndarray]:
+    ) -> _ZeroTtsDeferredStream:
         """Yield synthesized audio waveforms incrementally using progressive MOSS decoding.
 
         Args:
@@ -1392,7 +1698,7 @@ class ZeroTtsGgmlEngine:
             ValueError: If the requested voice is unsupported.
             RuntimeError: If the GGML context is closed or native generation fails.
         """
-        yield from self.infer_stream_normalized(
+        return self.infer_stream_normalized(
             self.normalize(text, voice=voice),
             voice=voice,
             seed=seed,
@@ -1527,84 +1833,299 @@ class ZeroTtsGgmlEngine:
             start = best
         return chunks
 
+    @staticmethod
+    def _worker_active(worker: threading.Thread, done: threading.Event | None) -> bool:
+        """Return whether a worker may still use the native context."""
+        if done is not None:
+            # The operation's own completion event outlives its thread.
+            return not done.is_set()
+        return True if worker.ident is None else worker.is_alive()
+
+    @staticmethod
+    def _producer_launched(worker: threading.Thread) -> bool:
+        """Return whether a producer was launched even when ``start()`` raised."""
+        if worker.ident is not None:
+            return True
+        try:
+            worker.join(timeout=0)
+        except RuntimeError:
+            return False
+        return True
+
+    def _busy_is_active(self, worker: threading.Thread) -> bool:
+        """Return whether the current owner may still be using the native context."""
+        return self._worker_active(worker, self._busy_done)
+
+    def _set_busy_worker(
+        self,
+        worker: threading.Thread,
+        done: threading.Event | None = None,
+        *,
+        owner: object | None = None,
+    ) -> None:
+        """Mark one thread as owning the native context until the operation completes."""
+        with self._busy_lock:
+            self._busy_owner = owner
+            self._busy_worker = worker
+            self._busy_done = done
+
+    def _clear_busy_worker(self, worker: threading.Thread) -> None:
+        """Release context ownership when the given worker still holds it."""
+        with self._busy_lock:
+            if self._busy_worker is not worker:
+                return
+            done = self._busy_done
+            self._busy_owner = None
+            self._busy_worker = None
+            self._busy_done = None
+        if done is not None:
+            done.set()
+
+    def _acquire_context(
+        self, owner: object, stop_event: threading.Event | None = None
+    ) -> threading.Event:
+        """Reserve the native context for one stream after any active owner finishes."""
+        # A failed finalizer thread leaves the stream queued; retry it now that
+        # no engine lock is held before deciding the context is still busy.
+        self._drain_abandoned_streams()
+        worker = threading.current_thread()
+        deadline = time.monotonic() + _WORKER_SHUTDOWN_TIMEOUT_SECONDS
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise StopIteration
+            wait_worker: threading.Thread | None = None
+            wait_done: threading.Event | None = None
+            registered: _ZeroTtsDeferredStream | None = None
+            with self._busy_lock:
+                if self._shutting_down or self._ctx is None:
+                    raise RuntimeError("ZeroTTS GGML context is closed")
+                current_owner = self._busy_owner
+                current_worker = self._busy_worker
+                current_done = self._busy_done
+                if current_owner is owner:
+                    if current_done is None:
+                        current_done = threading.Event()
+                        self._busy_done = current_done
+                    return current_done
+                registered = self._busy_session() if self._busy_session is not None else None
+                if (
+                    registered is not None
+                    and self._busy_session_owner is not None
+                    and self._busy_session_owner is not owner
+                    and not registered._closed
+                ):
+                    # An unfinished stream keeps the context until its consumer exits.
+                    raise RuntimeError("Previous ZeroTTS synthesis worker is still executing")
+                if current_worker is not None and self._worker_active(current_worker, current_done):
+                    if current_worker is worker:
+                        # Another stream already reserved this thread's context.
+                        raise RuntimeError("Previous ZeroTTS synthesis worker is still executing")
+                    wait_worker = current_worker
+                    wait_done = current_done
+                else:
+                    done = threading.Event()
+                    self._busy_owner = owner
+                    self._busy_worker = worker
+                    self._busy_done = done
+                    return done
+            # Drop the strong reference outside the lock so a stream finalizer
+            # cannot re-enter _busy_lock while it is held.
+            registered = None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if stop_event is not None and stop_event.is_set():
+                    raise StopIteration
+                raise RuntimeError("Previous ZeroTTS synthesis worker is still executing")
+            wait_timeout = remaining
+            if stop_event is not None:
+                # Wait in slices so cancellation is observed before the busy timeout.
+                wait_timeout = min(remaining, _BUSY_WAIT_SLICE_SECONDS)
+            if wait_done is not None:
+                # The operation can finish while an executor thread stays alive.
+                wait_done.wait(timeout=wait_timeout)
+            elif wait_worker is not None:
+                # Reserved but not started, or no completion event to wait on.
+                wait_worker.join(timeout=wait_timeout)
+
+    def _release_context(
+        self,
+        owner: object,
+        *,
+        force: bool = False,
+    ) -> None:
+        """Release a stream's reservation once no native call can still run.
+
+        Args:
+            owner: Reservation token that must still own the context.
+            force: Release even when another worker is still active.
+        """
+        with self._busy_lock:
+            if self._busy_owner is not owner:
+                return
+            worker = self._busy_worker
+            done = self._busy_done
+            if (
+                not force
+                and worker is not None
+                and worker is not threading.current_thread()
+                and self._worker_active(worker, done)
+            ):
+                # A producer still owns the context; keep the reservation for shutdown.
+                return
+            self._busy_owner = None
+            self._busy_worker = None
+            self._busy_done = None
+        if done is not None:
+            done.set()
+
+    def _transfer_context_worker(
+        self, owner: object, worker: threading.Thread
+    ) -> threading.Event | None:
+        """Move a reservation from the preparing thread to a pipeline worker."""
+        with self._busy_lock:
+            if self._busy_owner is not owner:
+                raise RuntimeError("ZeroTTS GGML context reservation was released")
+            self._busy_worker = worker
+            return self._busy_done
+
+    def _register_busy_session(self, session: _ZeroTtsDeferredStream) -> bool:
+        """Track a deferred session weakly if its reservation is still live."""
+        with self._busy_lock:
+            if self._shutting_down or self._ctx is None or self._busy_owner is not session._owner:
+                return False
+            self._busy_session = weakref.ref(session)
+            self._busy_session_owner = session._owner
+            return True
+
+    def _unregister_busy_session(self, session: _ZeroTtsDeferredStream) -> None:
+        """Forget a session that has finished, failed, or been closed."""
+        with self._busy_lock:
+            if self._busy_session_owner is not session._owner:
+                return
+            self._busy_session = None
+            self._busy_session_owner = None
+
+    def _close_suspended_session(self) -> None:
+        """Cancel and close a tracked session through its synchronized close path."""
+        with self._busy_lock:
+            current = self._busy_session
+            session = current() if current is not None else None
+            if session is None:
+                # Drop only the dead reference; a producer may still own the context.
+                self._busy_session = None
+                self._busy_session_owner = None
+        if session is not None:
+            session.close()
+
     def _prepare_synthesis_session(
         self,
         text: str,
         voice: str | None,
         seed: int | None,
-    ) -> bool:
+        owner: object | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> threading.Event | None:
         """Validate state and initialize native GGML context for utterance synthesis.
 
         Args:
             text: Normalized text to synthesize.
             voice: Voice identifier or display name.
             seed: Optional random generator seed.
+            owner: Stream reservation token; defaults to the calling thread.
+            stop_event: Optional cancellation event checked before native setup.
 
         Returns:
-            True if text tokens were generated and native session started, False if empty.
+            The reservation completion event when native setup succeeded, or None
+            when the text produced no body tokens.
 
         Raises:
+            StopIteration: If cancellation arrives before the native session starts.
             RuntimeError: If GGML context is closed, previous worker is busy, or begin fails.
         """
-        if self._ctx is None:
-            raise RuntimeError("ZeroTTS GGML context is closed")
+        resolved_owner = threading.current_thread() if owner is None else owner
+        done = self._acquire_context(resolved_owner, stop_event)
+        prepared = False
+        try:
+            with self._busy_lock:
+                if self._shutting_down or self._ctx is None:
+                    raise RuntimeError("ZeroTTS GGML context is closed")
+                ctx = self._ctx
+            if stop_event is not None and stop_event.is_set():
+                raise StopIteration
 
-        if self._busy_worker is not None and self._busy_worker.is_alive():
-            self._busy_worker.join(timeout=_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
-            if self._busy_worker.is_alive():
-                raise RuntimeError("Previous ZeroTTS synthesis worker is still executing")
-            self._busy_worker = None
+            self._rng = np.random.default_rng(self._seed if seed is None else seed)
 
-        self._rng = np.random.default_rng(self._seed if seed is None else seed)
+            voice_emb = self._resolve_voice_embedding(voice)
+            voice_emb_ptr = voice_emb.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
-        body_token_count = self.text_token_count(text)
-        if body_token_count > self.max_text_tokens:
-            raise SynthesisTextLimitError(
-                f"ZeroTTS text has {body_token_count} tokens; the engine accepts at most "
-                f"{self.max_text_tokens}"
+            body_token_count = self.text_token_count(text)
+            if body_token_count > self.max_text_tokens:
+                raise SynthesisTextLimitError(
+                    f"ZeroTTS text has {body_token_count} tokens; the engine accepts at most "
+                    f"{self.max_text_tokens}"
+                )
+            if body_token_count == 0 or not any(char.isalnum() for char in text):
+                # Punctuation may encode to body IDs but cannot produce speech.
+                return None
+            text_tokens = self._tokenizer(text)
+            text_ids = np.ascontiguousarray(text_tokens, dtype=np.int32)
+            if len(text_ids) == 0:
+                return None
+            if len(text_ids) > ZeroTtsLimit.MAX_TEXT_IDS:
+                raise SynthesisTextLimitError(
+                    f"ZeroTTS text produced {len(text_ids)} IDs; the engine accepts at most "
+                    f"{ZeroTtsLimit.MAX_TEXT_IDS}"
+                )
+
+            text_ids_ptr = text_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+
+            # Isolate this segment's timings from the cumulative native counters.
+            # Libraries predating zerotts_reset_timings keep accumulating across
+            # segments, so snapshot them and report the difference on completion.
+            with self._busy_lock:
+                if self._shutting_down or self._ctx is not ctx:
+                    raise RuntimeError("ZeroTTS GGML context is closed")
+            if stop_event is not None and stop_event.is_set():
+                raise StopIteration
+            reset_timings = getattr(self._lib, "zerotts_reset_timings", None)
+            if callable(reset_timings):
+                reset_timings(ctx)
+                self._timing_baseline = None
+            else:
+                self._timing_baseline = self._read_native_timings(ctx)
+
+            if stop_event is not None and stop_event.is_set():
+                # Cancellation arrived while timings were reset; skip the native
+                # call and let finally release the reservation.
+                raise StopIteration
+            ret = self._lib.zerotts_begin(
+                ctx,
+                text_ids_ptr,
+                len(text_ids),
+                voice_emb_ptr,
             )
-        text_tokens = self._tokenizer(text)
-        text_ids = np.ascontiguousarray(text_tokens, dtype=np.int32)
-        if len(text_ids) == 0:
-            return False
-        if len(text_ids) > ZeroTtsLimit.MAX_TEXT_IDS:
-            raise SynthesisTextLimitError(
-                f"ZeroTTS text produced {len(text_ids)} IDs; the engine accepts at most "
-                f"{ZeroTtsLimit.MAX_TEXT_IDS}"
-            )
-
-        voice_emb = self._resolve_voice_embedding(voice)
-        voice_emb_ptr = voice_emb.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        text_ids_ptr = text_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-
-        # Isolate this segment's timings from the cumulative native counters.
-        # Libraries predating zerotts_reset_timings keep accumulating across
-        # segments, so snapshot them and report the difference on completion.
-        reset_timings = getattr(self._lib, "zerotts_reset_timings", None)
-        if callable(reset_timings):
-            reset_timings(self._ctx)
-            self._timing_baseline = None
-        else:
-            self._timing_baseline = self._read_native_timings()
-
-        ret = self._lib.zerotts_begin(
-            self._ctx,
-            text_ids_ptr,
-            len(text_ids),
-            voice_emb_ptr,
-        )
-        if ret != 0:
-            raise RuntimeError(f"zerotts_begin failed with status code {ret}")
-        return True
+            if ret != 0:
+                raise RuntimeError(f"zerotts_begin failed with status code {ret}")
+            prepared = True
+            return done
+        finally:
+            if not prepared:
+                done.set()
+                self._release_context(resolved_owner)
+                # Shutdown may have detached the context while zerotts_begin was
+                # running; claim it now that completion is signaled.
+                self._claim_pending_context()
 
     def _infer_stream_sequential(
         self,
         stream: MossStreamingDecoder,
+        stop_event: threading.Event | None = None,
     ) -> Iterator[np.ndarray]:
         """Synthesize and decode audio chunks synchronously in the caller thread.
 
         Args:
             stream: Streaming neural codec decoder.
+            stop_event: Optional event signaling cancellation.
 
         Yields:
             Decoded audio chunks as float32 numpy arrays.
@@ -1614,17 +2135,19 @@ class ZeroTtsGgmlEngine:
         chunk_buf = np.empty((1, self.num_codebooks, cap_chunk_target), dtype=np.int32)
         target_chunk = first_chunk_target
         count = 0
-        for frame in self._generate_code_frames():
+        for frame in self._generate_code_frames(stop_event=stop_event):
             chunk_buf[0, :, count] = frame
             count += 1
             if count >= target_chunk:
                 audio_out = self._decode_audio_chunk(stream, chunk_buf[:, :, :count])
+                if stop_event is not None and stop_event.is_set():
+                    return
                 if audio_out is not None:
                     yield audio_out
                 count = 0
                 target_chunk = min(cap_chunk_target, target_chunk * 2)
 
-        if count > 0:
+        if count > 0 and (stop_event is None or not stop_event.is_set()):
             audio_out = self._decode_audio_chunk(stream, chunk_buf[:, :, :count])
             if audio_out is not None:
                 yield audio_out
@@ -1658,6 +2181,8 @@ class ZeroTtsGgmlEngine:
         chunk_queue: queue.Queue[np.ndarray | Exception | None],
         stop_event: threading.Event,
         producer_error: list[Exception],
+        *,
+        startup_gate: threading.Event | None = None,
     ) -> None:
         """Generate acoustic code frames and push chunk slices to pipeline queue.
 
@@ -1665,10 +2190,15 @@ class ZeroTtsGgmlEngine:
             chunk_queue: Inter-thread queue for generated code chunks.
             stop_event: Event signaling cancellation.
             producer_error: Destination list to capture unhandled worker exception.
+            startup_gate: Optional gate opened only after thread startup is confirmed.
         """
         first_chunk_target = 2
         cap_chunk_target = 16
         try:
+            if startup_gate is not None:
+                startup_gate.wait()
+                if stop_event.is_set():
+                    return
             chunk_buf = np.empty((1, self.num_codebooks, cap_chunk_target), dtype=np.int32)
             target_chunk = first_chunk_target
             count = 0
@@ -1715,13 +2245,10 @@ class ZeroTtsGgmlEngine:
             remaining = deadline - time.monotonic()
             worker.join(timeout=min(0.05, max(0.001, remaining)))
         if worker.is_alive():
-            self._busy_worker = worker
             _LOGGER.warning(
                 "ZeroTTS synthesis worker did not terminate within %g seconds",
                 _WORKER_SHUTDOWN_TIMEOUT_SECONDS,
             )
-        else:
-            self._busy_worker = None
 
     @staticmethod
     def _check_worker_empty_queue(
@@ -1752,6 +2279,7 @@ class ZeroTtsGgmlEngine:
         chunk_queue: queue.Queue[np.ndarray | Exception | None],
         worker: threading.Thread,
         producer_error: list[Exception],
+        stop_event: threading.Event | None = None,
     ) -> Iterator[np.ndarray]:
         """Consume code slices from queue and yield decoded audio waveform chunks.
 
@@ -1760,6 +2288,7 @@ class ZeroTtsGgmlEngine:
             chunk_queue: Inter-thread queue.
             worker: Active producer thread.
             producer_error: List capturing producer exceptions.
+            stop_event: Optional event signaling cancellation.
 
         Yields:
             Decoded audio chunks as float32 numpy arrays.
@@ -1767,7 +2296,7 @@ class ZeroTtsGgmlEngine:
         Raises:
             Exception: If producer encountered an error during frame generation.
         """
-        while True:
+        while stop_event is None or not stop_event.is_set():
             try:
                 item = chunk_queue.get(timeout=0.1)
             except queue.Empty:
@@ -1778,7 +2307,11 @@ class ZeroTtsGgmlEngine:
                 break
             if isinstance(item, Exception):
                 raise item
+            if stop_event is not None and stop_event.is_set():
+                break
             audio_out = self._decode_audio_chunk(stream, item)
+            if stop_event is not None and stop_event.is_set():
+                break
             if audio_out is not None:
                 yield audio_out
         if producer_error:
@@ -1787,31 +2320,118 @@ class ZeroTtsGgmlEngine:
     def _infer_stream_pipelined(
         self,
         stream: MossStreamingDecoder,
+        stop_event: threading.Event | None = None,
+        owner: object | None = None,
+        done: threading.Event | None = None,
+        *,
+        started: threading.Event | None = None,
+        producer_finished: threading.Event | None = None,
+        on_producer_exit: Callable[[], None] | None = None,
     ) -> Iterator[np.ndarray]:
         """Coordinate producer thread and decode audio asynchronously in caller thread.
 
         Args:
             stream: Streaming neural codec decoder.
+            stop_event: Optional event signaling cancellation.
+            owner: Stream reservation token; defaults to the calling thread.
+            done: Completion event captured for this stream's reservation.
+            started: Optional event signaled once the producer thread owns completion.
+            producer_finished: Optional event signaled when the producer thread exits.
+            on_producer_exit: Optional completion hook run after iteration stops.
 
         Yields:
             Decoded audio chunks as float32 numpy arrays.
         """
+        owner_token = threading.current_thread() if owner is None else owner
         chunk_queue: queue.Queue[np.ndarray | Exception | None] = queue.Queue(maxsize=4)
-        stop_event = threading.Event()
+        session_stop = stop_event if stop_event is not None else threading.Event()
         producer_error: list[Exception] = []
+        startup_gate = threading.Event()
+
+        def run_producer() -> None:
+            """Run the producer loop and signal when native generation stops."""
+            try:
+                self._run_producer_loop(
+                    chunk_queue,
+                    session_stop,
+                    producer_error,
+                    startup_gate=startup_gate,
+                )
+            finally:
+                if producer_finished is not None:
+                    producer_finished.set()
+                if on_producer_exit is not None:
+                    on_producer_exit()
+                # Generation has stopped; free a detached context exactly once.
+                self._claim_pending_context(threading.current_thread())
 
         worker = threading.Thread(
-            target=self._run_producer_loop,
-            args=(chunk_queue, stop_event, producer_error),
+            target=run_producer,
             daemon=True,
         )
-        self._busy_worker = worker
-        worker.start()
+        reserved_done = self._transfer_context_worker(owner_token, worker)
+        if done is None:
+            done = reserved_done
+
+        # The producer is recorded as pending by _transfer_context_worker, but
+        # never wait for Thread.start() while holding the lease lock: close()
+        # needs that lock to signal shutdown even when thread bootstrap stalls.
+        with self._busy_lock:
+            blocked = self._shutting_down or self._ctx is None
+        if blocked:
+            # The session finalizer releases the reservation and signals
+            # completion after the decoder closes, so shutdown cannot free the
+            # native context while cleanup is still pending.
+            raise RuntimeError("ZeroTTS GGML context is closed")
+
+        start_error: BaseException | None = None
+        authorized = False
+        try:
+            worker.start()
+        except BaseException as exc:
+            start_error = exc
+        else:
+            try:
+                with self._busy_lock:
+                    # Authorize native work only when the reservation and engine
+                    # state survived the unlocked startup wait.
+                    if (
+                        not self._shutting_down
+                        and self._ctx is not None
+                        and self._busy_owner is owner_token
+                        and self._busy_worker is worker
+                    ):
+                        if started is not None:
+                            started.set()
+                        startup_gate.set()
+                        authorized = True
+            except BaseException as exc:
+                start_error = exc
+
+        if start_error is not None or not authorized:
+            # Cancel before opening the gate so a launched producer cannot make
+            # its first native call, then release it and wait for it to exit.
+            session_stop.set()
+            startup_gate.set()
+            launched = self._producer_launched(worker)
+            if launched:
+                # Mark the producer as started so session cleanup waits for it
+                # before signaling reservation completion.
+                if started is not None:
+                    started.set()
+                self._drain_and_join_worker(worker, chunk_queue, session_stop)
+            if start_error is not None:
+                raise start_error
+            raise RuntimeError("ZeroTTS GGML context is closed")
 
         try:
-            yield from self._consume_pipeline_queue(stream, chunk_queue, worker, producer_error)
+            yield from self._consume_pipeline_queue(
+                stream, chunk_queue, worker, producer_error, session_stop
+            )
         finally:
-            self._drain_and_join_worker(worker, chunk_queue, stop_event)
+            # Native generation must stop before the session closes the decoder;
+            # the session signals done only after that close completes.
+            self._drain_and_join_worker(worker, chunk_queue, session_stop)
 
     def infer_stream_normalized(
         self,
@@ -1819,7 +2439,7 @@ class ZeroTtsGgmlEngine:
         *,
         voice: str | None = None,
         seed: int | None = None,
-    ) -> Iterator[np.ndarray]:
+    ) -> _ZeroTtsDeferredStream:
         """Yield audio for text that has already passed through the configured normalizer.
 
         Args:
@@ -1830,33 +2450,109 @@ class ZeroTtsGgmlEngine:
         Yields:
             Decoded audio chunks as float32 numpy arrays.
         """
-        if not self._prepare_synthesis_session(text, voice, seed):
-            return
+        return _ZeroTtsDeferredStream(self, text, voice, seed)
 
-        stream = self._codec.streaming_decoder()
+    def _infer_stream_session(
+        self,
+        text: str,
+        stop_event: threading.Event | None = None,
+        owner: object | None = None,
+        done: threading.Event | None = None,
+    ) -> Iterator[np.ndarray]:
+        """Yield audio for a prepared native synthesis session."""
+        owner_token = threading.current_thread() if owner is None else owner
+        pipelined = self.pipelined
+        stream: MossStreamingDecoder | None = None
+        producer_started = threading.Event()
+        producer_finished = threading.Event()
+        decoder_closed = threading.Event()
+        completion_lock = threading.Lock()
+        completed = False
+
+        def complete_pipelined_session(*, log_timings: bool) -> None:
+            """Release the reservation once both the producer and decoder finish."""
+            nonlocal completed
+            with completion_lock:
+                if completed or not producer_finished.is_set() or not decoder_closed.is_set():
+                    return
+                completed = True
+                try:
+                    if log_timings:
+                        # Counters are stable because native generation stopped.
+                        self._log_native_timings(len(text), force=True)
+                finally:
+                    if done is not None:
+                        done.set()
+                    # The cleanup thread may have failed to start; the last
+                    # participant frees the detached context now that both the
+                    # producer and decoder have finished.
+                    self._claim_pending_context()
+
         try:
-            if not self.pipelined:
-                yield from self._infer_stream_sequential(stream)
+            # Decoder creation is inside cleanup so a failure still releases the
+            # reservation taken during preparation.
+            stream = self._codec.streaming_decoder()
+            if stop_event is not None and stop_event.is_set():
+                # Cancellation arrived while the decoder was created; skip
+                # startup so iteration ends cleanly instead of raising.
+                return
+            if not pipelined:
+                yield from self._infer_stream_sequential(stream, stop_event)
             else:
-                yield from self._infer_stream_pipelined(stream)
+                yield from self._infer_stream_pipelined(
+                    stream,
+                    stop_event,
+                    owner_token,
+                    done,
+                    started=producer_started,
+                    producer_finished=producer_finished,
+                    on_producer_exit=lambda: complete_pipelined_session(log_timings=False),
+                )
         finally:
-            stream.close()
-            self._log_native_timings(len(text))
+            try:
+                if stream is not None:
+                    stream.close()
+            finally:
+                decoder_closed.set()
+                if not pipelined:
+                    # Read the counters before the operation event can release it.
+                    try:
+                        self._log_native_timings(len(text), force=True)
+                    finally:
+                        if done is not None:
+                            done.set()
+                            # Free a detached context once its operation is complete.
+                            self._claim_pending_context()
+                elif producer_started.is_set():
+                    complete_pipelined_session(log_timings=True)
+                elif done is not None:
+                    # Decoder creation or reservation transfer failed before a
+                    # producer took over, so this session still owns the event.
+                    done.set()
+                    self._claim_pending_context()
+                # A timed-out producer keeps the reservation for shutdown so a
+                # detached native call cannot overlap a new session. Its own exit
+                # signals completion once decoder cleanup has finished.
+                self._release_context(owner_token, force=not pipelined)
 
-    def _read_native_timings(self) -> _ZeroTtsTimings | None:
+    def _read_native_timings(self, ctx: ctypes.c_void_p | None = None) -> _ZeroTtsTimings | None:
         """Read the raw native timing counters for the current context.
+
+        Args:
+            ctx: Optional context captured when the reservation was acquired.
 
         Returns:
             Native timing counters, or None when the native context is closed.
         """
-        if self._ctx is None:
+        context = self._ctx if ctx is None else ctx
+        if context is None:
             return None
         text_ms = ctypes.c_double()
         frame_ms = ctypes.c_double()
         advance_ms = ctypes.c_double()
         frames = ctypes.c_int()
         self._lib.zerotts_timings(
-            self._ctx,
+            context,
             ctypes.byref(text_ms),
             ctypes.byref(frame_ms),
             ctypes.byref(advance_ms),
@@ -1864,7 +2560,7 @@ class ZeroTtsGgmlEngine:
         )
         return _ZeroTtsTimings(text_ms.value, frame_ms.value, advance_ms.value, frames.value)
 
-    def _log_native_timings(self, text_chars: int) -> None:
+    def _log_native_timings(self, text_chars: int, *, force: bool = False) -> None:
         """Log native stage timings for the segment that just finished.
 
         Counters are reset when a segment starts, so each line covers one
@@ -1876,15 +2572,21 @@ class ZeroTtsGgmlEngine:
         The native counters are plain fields written by zerotts_frame and
         zerotts_advance without synchronization. Reading them while the
         producer worker is still running would race with those writes, so skip
-        the read when the worker outlived the shutdown timeout.
+        the read when the worker outlived the shutdown timeout unless the
+        caller knows generation has stopped.
 
         Args:
             text_chars: Character count of the synthesized segment.
+            force: Read counters even when a completed worker record remains.
         """
         if not _LOGGER.isEnabledFor(logging.DEBUG) or self._ctx is None:
             return
         busy_worker = self._busy_worker
-        if busy_worker is not None and busy_worker.is_alive():
+        if (
+            not force
+            and busy_worker is not None
+            and self._worker_active(busy_worker, self._busy_done)
+        ):
             return
         timings = self._read_native_timings()
         if timings is None:
@@ -1917,55 +2619,215 @@ class ZeroTtsGgmlEngine:
         del voice
         return text if self._normalize_fn is None else self._normalize_fn(text)
 
-    def _defer_context_cleanup(
-        self, busy_worker: threading.Thread, ctx_to_free: ctypes.c_void_p
-    ) -> None:
-        """Schedule asynchronous native context deallocation after worker thread termination.
+    def _claim_pending_context(self, worker: threading.Thread | None = None) -> None:
+        """Free a detached native context exactly once, optionally only for one worker."""
+        with self._busy_lock:
+            record = self._pending_cleanup
+            if record is None or (worker is not None and record.worker is not worker):
+                return
+            if record.done is not None and not record.done.is_set():
+                # The operation still owns the native context until completion.
+                return
+            self._pending_cleanup = None
+        self._lib.zerotts_free(record.ctx)
+
+    def _schedule_stream_finalize(self, session: _ZeroTtsDeferredStream) -> None:
+        """Run a stream's synchronous close on a helper thread during finalization.
+
+        Python can invoke a stream finalizer while the current thread holds
+        ``_busy_lock``. Closing the generator inline would re-enter that
+        non-reentrant lock, so retain the session and hand the work to a daemon
+        thread. If the thread cannot start, the session stays queued for the
+        next drain instead of leaking its reservation.
+        """
+        self._lease.retain_abandoned(session)
+        try:
+            thread = threading.Thread(
+                target=self._drain_abandoned_streams,
+                name="ZeroTtsStreamFinalize",
+                daemon=True,
+            )
+            thread.start()
+        except Exception:
+            _LOGGER.exception(
+                "Failed to start ZeroTTS stream finalization; "
+                "retaining the session for a later cleanup"
+            )
+
+    def _drain_abandoned_streams(self) -> None:
+        """Close queued abandoned streams without holding the engine lock."""
+        pending = self._lease.take_abandoned()
+        for session in pending:
+            if session._lock.locked():
+                # An active next() still owns the session; ask it to stop and
+                # retry from a later drain instead of blocking this caller.
+                session.request_stop()
+                self._lease.retain_abandoned(session)
+                continue
+            try:
+                released = session.close()
+            except Exception:
+                # close() releases the reservation in its finally block even
+                # when decoder cleanup raises.
+                released = not session._session_active
+                _LOGGER.exception("Failed to close an abandoned ZeroTTS stream")
+            if not released and session._session_active:
+                self._lease.retain_abandoned(session)
+
+    def _defer_context_cleanup(self, record: _PendingContextCleanup) -> None:
+        """Schedule asynchronous native context deallocation after the operation ends.
 
         Args:
-            busy_worker: Still-active worker thread.
-            ctx_to_free: Native context pointer to release.
+            record: Detached context and the worker that must finish using it.
         """
-        lib = self._lib
 
         def _deferred_cleanup() -> None:
-            """Wait for worker exit before deallocating native context."""
-            busy_worker.join()
-            lib.zerotts_free(ctx_to_free)
+            """Wait for context ownership to end before deallocating native context."""
+            if record.done is not None:
+                record.done.wait()
+            else:
+                record.worker.join()
+            self._claim_pending_context(record.worker)
 
-        self._cleanup_thread = threading.Thread(
-            target=_deferred_cleanup,
-            name="ZeroTtsDeferredContextFree",
-            daemon=True,
-        )
-        self._cleanup_thread.start()
+        try:
+            thread = threading.Thread(
+                target=_deferred_cleanup,
+                name="ZeroTtsDeferredContextFree",
+                daemon=True,
+            )
+            thread.start()
+        except Exception:
+            # Keep the pending record so a later close() or worker completion
+            # can still free the detached context exactly once.
+            _LOGGER.exception(
+                "Failed to start ZeroTTS deferred context cleanup; "
+                "keeping the native context for a later close()"
+            )
+            return
+        self._cleanup_thread = thread
 
-    def _handle_unresponsive_worker(self, busy_worker: threading.Thread) -> None:
+    def _finish_pending_cleanup(self, current: threading.Thread) -> None:
+        """Claim a detached context after a later shutdown confirms the worker stopped."""
+        with self._busy_lock:
+            record = self._pending_cleanup
+        if record is None:
+            return
+        cleanup_thread = self._cleanup_thread
+        if cleanup_thread is not None and cleanup_thread.is_alive():
+            # The scheduled cleanup already owns the claim.
+            return
+        if record.worker is current:
+            self._claim_pending_context(current)
+            return
+        if record.done is not None:
+            record.done.wait(timeout=_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+            completed = record.done.is_set()
+        else:
+            record.worker.join(timeout=_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+            completed = not record.worker.is_alive()
+        if completed:
+            self._claim_pending_context(record.worker)
+        else:
+            # Retry scheduling; a failed start leaves the record for a later close().
+            self._defer_context_cleanup(record)
+
+    def _handle_unresponsive_worker(
+        self,
+        busy_worker: threading.Thread,
+        busy_done: threading.Event | None,
+    ) -> None:
         """Handle a worker thread that failed to stop within shutdown timeout.
 
         Args:
             busy_worker: The active worker thread that did not terminate.
+            busy_done: Optional event signaling operation completion.
         """
         _LOGGER.warning(
             "ZeroTTS synthesis worker still executing after %g seconds; "
             "scheduling deferred native context deallocation",
             _WORKER_SHUTDOWN_TIMEOUT_SECONDS,
         )
-        ctx_to_free = self._ctx
-        self._ctx = None
-        self._busy_worker = None
-        if ctx_to_free is not None:
-            self._defer_context_cleanup(busy_worker, ctx_to_free)
+        record: _PendingContextCleanup | None = None
+        completed = False
+        with self._busy_lock:
+            ctx_to_free = self._ctx
+            self._ctx = None
+            self._busy_owner = None
+            self._busy_worker = None
+            self._busy_done = None
+            self._busy_session = None
+            self._busy_session_owner = None
+            if ctx_to_free is not None:
+                record = _PendingContextCleanup(ctx_to_free, busy_worker, busy_done)
+                self._pending_cleanup = record
+                # Completion can race with the shutdown timeout. Recheck while
+                # the record is published so a finished operation frees it now.
+                completed = not self._worker_active(busy_worker, busy_done)
+        if record is not None:
+            if completed:
+                self._claim_pending_context(busy_worker)
+            else:
+                self._defer_context_cleanup(record)
 
     def close(self) -> None:
         """Release native model resources and tensor buffers."""
-        busy_worker = getattr(self, "_busy_worker", None)
-        if busy_worker is not None and busy_worker.is_alive():
-            busy_worker.join(timeout=_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
-            if busy_worker.is_alive():
-                self._handle_unresponsive_worker(busy_worker)
-                return
+        current = threading.current_thread()
+        with self._busy_lock:
+            self._shutting_down = True
+        # A finalizer that could not start a cleanup thread left its session
+        # queued; drain it synchronously before native resources are released.
+        self._drain_abandoned_streams()
+        session_error: BaseException | None = None
+        try:
+            self._close_suspended_session()
+        except BaseException as exc:
+            session_error = exc
+        try:
+            self._finish_native_close(current)
+        except BaseException:
+            if session_error is None:
+                raise
+            # The native context is already cleaned up; keep the decoder error
+            # as the error the caller sees.
+            _LOGGER.exception("ZeroTTS cleanup failed after a session close error")
+        if session_error is not None:
+            raise session_error
+
+    def _finish_native_close(self, current: threading.Thread) -> None:
+        """Wait for active native work and free the context after session shutdown."""
+        # Read the worker and its completion event together so both belong to
+        # the same reservation when deciding whether shutdown must wait.
+        with self._busy_lock:
+            busy_worker = self._busy_worker
+            busy_done = self._busy_done
+        if busy_worker is not None and busy_worker is not current:
+            if busy_worker.is_alive() and (busy_done is None or not busy_done.is_set()):
+                if busy_done is not None:
+                    busy_done.wait(timeout=_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+                else:
+                    busy_worker.join(timeout=_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+            with self._busy_lock:
+                # Recheck the reservation before clearing or detaching it.
+                same_reservation = self._busy_worker is busy_worker
+                completed = same_reservation and not self._worker_active(busy_worker, busy_done)
+            if completed:
+                self._clear_busy_worker(busy_worker)
+        with self._busy_lock:
+            busy_worker = self._busy_worker
+            busy_done = self._busy_done
+        if busy_worker is not None and self._worker_active(busy_worker, busy_done):
+            self._handle_unresponsive_worker(busy_worker, busy_done)
+            return
+        ctx_to_free: ctypes.c_void_p | None
+        with self._busy_lock:
+            done = self._busy_done
+            self._busy_owner = None
             self._busy_worker = None
-        if getattr(self, "_ctx", None) is not None:
-            self._lib.zerotts_free(self._ctx)
+            self._busy_done = None
+            ctx_to_free = self._ctx
             self._ctx = None
+        if done is not None:
+            done.set()
+        if ctx_to_free is not None:
+            self._lib.zerotts_free(ctx_to_free)
+        self._finish_pending_cleanup(current)
