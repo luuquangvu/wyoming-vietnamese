@@ -4457,6 +4457,19 @@ def test_stream_clause_detector_emits_after_a_mixed_quote_run() -> None:
     assert detector.finish_with_separators() == []
 
 
+def test_stream_clause_detector_attaches_a_leading_closer_across_a_committed_sentence() -> None:
+    """Test a quote run reuses the wrapper state of already emitted sentences."""
+    text = "Anh nói \"'Hello. Một câu. ''Goodbye!'\" xong."
+    detector = StreamClauseDetector()
+    assert detector.add_chunk_with_separators(text) == [
+        ("Anh nói \"'Hello.", " "),
+        ("Một câu. '", ""),
+        ("'Goodbye!'\"", " "),
+        ("xong.", ""),
+    ]
+    assert detector.finish_with_separators() == []
+
+
 def test_scan_trailing_wrappers_reads_a_quote_run_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4479,6 +4492,28 @@ def test_scan_trailing_wrappers_reads_a_quote_run_once(
         text.index(" ") + 1
     )
     assert calls == 1
+
+
+def test_trailing_quote_attachment_bounds_the_prefix_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test quote attachment scans only the tracking window before the run."""
+    monkeypatch.setattr("wyoming_vietnamese.tts._WRAPPER_TRACK_MAX_CHARS", 40)
+    import wyoming_vietnamese.tts as tts_module
+
+    real_starts = tts_module._unclosed_wrapper_starts
+    scanned_lengths: list[int] = []
+
+    def record_length(text: str, context: str = "") -> list[int]:
+        scanned_lengths.append(len(text))
+        return real_starts(text, context)
+
+    monkeypatch.setattr(tts_module, "_unclosed_wrapper_starts", record_length)
+    text = '"' + '1" ' * 500 + "Hello.''Goodbye!"
+    run_start = text.index("''")
+    tts_module._trailing_quote_attachment(text, run_start, run_start + 2)
+    assert scanned_lengths
+    assert max(scanned_lengths) <= 41
 
 
 def test_stream_clause_detector_keeps_a_quote_before_a_bracket_with_the_bracket() -> None:

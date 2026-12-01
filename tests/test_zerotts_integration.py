@@ -142,10 +142,15 @@ def test_native_library_fallback_skips_directories(
 def test_native_library_default_search_ignores_assets_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test the default library root stays under the repository."""
+    """Test the default library lookup does not follow the assets override."""
     monkeypatch.delenv(_LIB_ENV, raising=False)
-    monkeypatch.setenv(_ASSETS_ENV, str(tmp_path / "models"))
-    assert _lib_root() == Path(__file__).resolve().parent.parent / "scratch" / "lib"
+    lib_root = tmp_path / "lib"
+    library = lib_root / "libzerotts.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"library")
+    monkeypatch.setattr(f"{__name__}._lib_root", lambda: lib_root)
+    monkeypatch.setenv(_ASSETS_ENV, str(tmp_path / "assets" / "models"))
+    assert _native_library() == library
 
 
 @pytest.fixture(params=[True, False], ids=["pipelined", "sequential"])

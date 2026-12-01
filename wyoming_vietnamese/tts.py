@@ -1202,16 +1202,24 @@ def _unclosed_wrapper_starts(text: str, context: str = "") -> list[int]:
     return [pos for _, pos in stack]
 
 
-def _trailing_quote_attachment(text: str, run_start: int, run_end: int) -> int:
-    """Return how many leading quotes of an opening run still close wrappers."""
+def _trailing_quote_attachment(text: str, run_start: int, run_end: int, context: str = "") -> int:
+    """Return how many leading quotes of an opening run still close wrappers.
+
+    ``context`` is the bounded text immediately preceding ``text``. Only the last
+    tracking window before the run is scanned, so repeated measurement quotes
+    cannot make prefix analysis quadratic.
+    """
     if run_end - run_start <= 1:
         return 0
-    stack = [(text[position], position) for position in _unclosed_wrapper_starts(text[:run_start])]
+    prefix = context + text[:run_start]
+    prefix_context, window = _window_with_context(prefix, _WRAPPER_TRACK_MAX_CHARS + 1)
+    starts = _unclosed_wrapper_starts(window, prefix_context)
+    stack = [window[position] for position in starts]
     attached = 0
     # The final quote opens the next word, while earlier quotes may be closers.
     for position in range(run_start, run_end - 1):
         quote = text[position]
-        if stack and stack[-1][0] == quote and not _measurement_quote_stays_open(text, position):
+        if stack and stack[-1] == quote and not _measurement_quote_stays_open(text, position):
             stack.pop()
             attached += 1
             continue
@@ -1253,6 +1261,16 @@ class _WrapperTracker:
     def reset(self) -> None:
         """Drop all retained wrapper context."""
         self._retained = ""
+
+    @property
+    def retained(self) -> str:
+        """Return the bounded text retained from emitted segments."""
+        return self._retained
+
+    @property
+    def max_chars(self) -> int:
+        """Return the maximum number of retained wrapper characters."""
+        return self._max_chars
 
     def is_open(self, buffer: str) -> bool:
         """Return whether the buffered text still leaves a tracked wrapper open."""
@@ -1477,28 +1495,36 @@ class StreamClauseDetector:
     def _split(self) -> tuple[list[tuple[str, str]], str]:
         """Split the buffered text into completed pairs and the remaining tail."""
         pairs: list[tuple[str, str]] = []
+        # Wrapper context from earlier emitted segments still applies to the first
+        # boundary, and each committed piece extends it for later boundaries.
+        context = self._wrapper.retained
+        limit = self._wrapper.max_chars + 1
         while self.buffer:
             match = self._find_natural_boundary()
             if match is None:
                 break
-            end_pos = self._resolve_boundary(match)
+            end_pos = self._resolve_boundary(match, context)
+            piece = self.buffer[:end_pos]
             pair = self._commit_boundary(self.buffer, end_pos)
             if pair is not None:
                 pairs.append(pair)
+            last_break = piece.rfind("\n")
+            context = piece[last_break + 1 :] if last_break >= 0 else (context + piece)[-limit:]
         return pairs, self.buffer
 
-    def _resolve_boundary(self, match: re.Match[str]) -> int:
+    def _resolve_boundary(self, match: re.Match[str], context: str = "") -> int:
         """Resolve closing wrappers at one boundary."""
         if any(char in _LINE_BREAK_CHARS for char in match.group(1)):
             return match.end()
         # Keep closing wrappers with the preceding sentence.
-        return self._scan_trailing_wrappers(self.buffer, match.end(1), match.end())
+        return self._scan_trailing_wrappers(self.buffer, match.end(1), match.end(), context)
 
     def _scan_trailing_wrappers(
         self,
         window: str,
         delimiter_end: int,
         base_end: int,
+        context: str = "",
     ) -> int:
         """Return the boundary extended across any closing wrappers that follow it."""
         wrapper_end = delimiter_end
@@ -1515,7 +1541,7 @@ class StreamClauseDetector:
                 if _quote_starts_word(window, scan_pos):
                     # Keep only the run's closing prefix with the current sentence;
                     # the remaining quote opens the next word.
-                    attached = _trailing_quote_attachment(window, scan_pos, run_end)
+                    attached = _trailing_quote_attachment(window, scan_pos, run_end, context)
                     scan_pos += attached
                     wrapper_end = scan_pos
                     break
