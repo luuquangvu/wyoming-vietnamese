@@ -206,6 +206,9 @@ def test_server_config_rejects_invalid_values(environment: dict[str, str], messa
         "TTS_CACHE_MAX_ENTRIES",
         "TTS_CACHE_MAX_MB",
         "TTS_CACHE_MAX_ITEM_MB",
+        "ZEROTTS_CODEC_THREADS",
+        "ZEROTTS_GGML_THREADS",
+        "ZEROTTS_OPPORTUNISTIC",
     ],
 )
 def test_server_config_warns_on_deprecated_settings(

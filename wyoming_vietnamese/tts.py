@@ -3292,7 +3292,6 @@ def initialize_zerotts(
     *,
     cpu_variant: str | ZeroTtsVariant | None = None,
     resolution: ZeroTtsModelResolution | None = None,
-    pipelined: bool | None = None,
     codec_int8: bool | None = None,
     max_codebooks: int | None = None,
 ) -> ZeroTtsGgmlEngine:
@@ -3306,7 +3305,6 @@ def initialize_zerotts(
         gguf_path: Optional explicit path to the target GGUF model file.
         cpu_variant: Optional explicit CPU variant for model selection.
         resolution: Optional pre-resolved ZeroTTS model resolution carrying spec and path.
-        pipelined: Optional override for pipelined streaming execution.
         codec_int8: Optional override for MOSS neural codec INT8 precision.
         max_codebooks: Optional upper bound on generated acoustic codebooks.
 
@@ -3351,8 +3349,6 @@ def initialize_zerotts(
     )
     initialization_started = perf_counter()
     engine_kwargs: dict[str, Any] = {}
-    if pipelined is not None:
-        engine_kwargs["pipelined"] = pipelined
     if codec_int8 is not None:
         engine_kwargs["codec_int8"] = codec_int8
     if max_codebooks is not None:

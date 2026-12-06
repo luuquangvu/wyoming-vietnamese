@@ -925,22 +925,23 @@ def _init_null_voice_embedding(model_dir: Path, hp: _ZeroTtsHParams) -> np.ndarr
 
 def _resolve_engine_options(
     num_threads: int,
-    pipelined: bool | None,
     max_codebooks: int | None = None,
 ) -> tuple[int, bool, int, int, int]:
     """Resolve runtime threading, pipelining, and codebook depth flags.
 
+    Pipelining is derived from the thread budget: a single thread has no
+    second core to overlap generation with decoding, so it runs sequentially.
+    Every multi-thread configuration pipelines.
+
     Args:
         num_threads: Requested CPU thread count.
-        pipelined: Pipelining override.
         max_codebooks: Optional upper bound on generated acoustic codebooks.
 
     Returns:
         Tuple of (total_threads, pipelined, ggml_threads, codec_threads, max_codebooks).
     """
     total_threads = resolve_cpu_threads(num_threads)
-    effective_pipelined = True if pipelined is None else pipelined
-    is_pipelined = effective_pipelined and total_threads > 1
+    is_pipelined = total_threads > 1
 
     ggml_thr, codec_thr = resolve_zerotts_thread_budget(total_threads)
 
@@ -994,7 +995,6 @@ class ZeroTtsGgmlEngine:
         num_threads: int = 0,
         custom_lib_path: Path | None = None,
         seed: int = 1234,
-        pipelined: bool | None = None,
         codec_int8: bool | None = None,
         max_codebooks: int | None = None,
     ) -> None:
@@ -1007,7 +1007,6 @@ class ZeroTtsGgmlEngine:
             num_threads: CPU thread count for inference.
             custom_lib_path: Optional explicit path to libzerotts.so.
             seed: Default random generator seed for deterministic frame sampling.
-            pipelined: Whether to overlap GGML frame synthesis and ONNX codec decoding.
             codec_int8: Optional override for MOSS neural codec INT8 precision.
             max_codebooks: Optional upper bound on generated acoustic codebooks.
 
@@ -1025,13 +1024,12 @@ class ZeroTtsGgmlEngine:
         self.chunks_are_sentences: bool = False
         (
             self.total_threads,
-            self.pipelined,
+            self._pipelined,
             self.threads,
             self.codec_threads,
             self.max_codebooks,
         ) = _resolve_engine_options(
             num_threads=num_threads,
-            pipelined=pipelined,
             max_codebooks=max_codebooks,
         )
         self.codec_int8: bool = resolve_zerotts_codec_int8(
@@ -1096,6 +1094,16 @@ class ZeroTtsGgmlEngine:
         except Exception:
             self.close()
             raise
+
+    @property
+    def pipelined(self) -> bool:
+        """Return whether GGML generation and codec decoding overlap.
+
+        The value is fixed at construction from the resolved thread budget and
+        is read-only so the native GGML context and codec session cannot end up
+        paired with a thread split that does not match the execution mode.
+        """
+        return self._pipelined
 
     @property
     def _busy_lock(self) -> threading.Lock:
