@@ -3294,7 +3294,6 @@ def initialize_zerotts(
     resolution: ZeroTtsModelResolution | None = None,
     pipelined: bool | None = None,
     codec_int8: bool | None = None,
-    opportunistic: bool | None = None,
     max_codebooks: int | None = None,
 ) -> ZeroTtsGgmlEngine:
     """Initialize ZeroTTS using default GGUF and runtime paths unless overridden.
@@ -3309,7 +3308,6 @@ def initialize_zerotts(
         resolution: Optional pre-resolved ZeroTTS model resolution carrying spec and path.
         pipelined: Optional override for pipelined streaming execution.
         codec_int8: Optional override for MOSS neural codec INT8 precision.
-        opportunistic: Optional override for opportunistic thread budgeting.
         max_codebooks: Optional upper bound on generated acoustic codebooks.
 
     Returns:
@@ -3357,8 +3355,6 @@ def initialize_zerotts(
         engine_kwargs["pipelined"] = pipelined
     if codec_int8 is not None:
         engine_kwargs["codec_int8"] = codec_int8
-    if opportunistic is not None:
-        engine_kwargs["opportunistic"] = opportunistic
     if max_codebooks is not None:
         engine_kwargs["max_codebooks"] = max_codebooks
 

@@ -887,202 +887,23 @@ def _configure_zerotts_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
-def _default_non_pipelined_codec_threads(total: int) -> int:
-    """Return default ONNX codec thread count for non-pipelined execution.
+def resolve_zerotts_thread_budget(total_threads: int) -> tuple[int, int]:
+    """Resolve the balanced GGML and ONNX codec thread counts.
+
+    The codec gets ``total_threads // 2``; GGML gets the remainder. A
+    one-thread budget returns ``(1, 1)`` and the engine disables pipelining.
 
     Args:
-        total: Available CPU thread count.
-
-    Returns:
-        Recommended codec thread count.
-    """
-    if total <= 2:
-        return 1
-    return 2 if total <= 4 else min(total // 2, 4)
-
-
-def _default_pipelined_codec_threads(total: int) -> int:
-    """Return default ONNX codec thread count for pipelined execution.
-
-    Args:
-        total: Available CPU thread count.
-
-    Returns:
-        Recommended codec thread count.
-    """
-    if total <= 4:
-        return 1
-    if total <= 8:
-        return 2
-    return 3 if total <= 12 else 4
-
-
-def _read_env_thread_override(env_var_name: str) -> int | None:
-    """Read and validate an integer thread count from an environment variable.
-
-    Args:
-        env_var_name: Name of the environment variable.
-
-    Returns:
-        Positive integer thread count if valid and set, None otherwise.
-    """
-    if env_var_name not in os.environ:
-        return None
-    with contextlib.suppress(ValueError):
-        val = int(os.environ[env_var_name].strip())
-        if val > 0:
-            return val
-    return None
-
-
-def _resolve_dual_override_threads(
-    effective_codec: int,
-    effective_ggml: int,
-    total: int,
-    *,
-    opportunistic: bool,
-) -> tuple[int, int]:
-    """Resolve thread allocation when both codec and GGML overrides are specified.
-
-    Args:
-        effective_codec: Resolved codec thread count override.
-        effective_ggml: Resolved GGML thread count override.
-        total: Available CPU threads budget (at least 2).
-        opportunistic: Whether opportunistic oversubscription is allowed for <= 4 cores.
-
-    Returns:
-        Tuple of (ggml_threads, codec_threads).
-    """
-    c_threads = min(max(1, effective_codec), total - 1)
-    g_max = total if (opportunistic and 2 < total <= 4 and c_threads == 1) else total - c_threads
-    g_threads = min(max(1, effective_ggml), g_max)
-    return g_threads, c_threads
-
-
-def _resolve_explicit_pipelined_threads(
-    effective_codec: int | None,
-    effective_ggml: int | None,
-    total: int,
-    *,
-    opportunistic: bool = True,
-) -> tuple[int, int] | None:
-    """Resolve thread allocation when explicit overrides are specified.
-
-    Args:
-        effective_codec: Resolved codec thread count override or None.
-        effective_ggml: Resolved GGML thread count override or None.
-        total: Available CPU threads budget (at least 2).
-        opportunistic: Whether opportunistic oversubscription is allowed for <= 4 cores.
-
-    Returns:
-        Tuple of (ggml_threads, codec_threads) if overrides exist, None otherwise.
-    """
-    if effective_codec is not None and effective_ggml is not None:
-        return _resolve_dual_override_threads(
-            effective_codec, effective_ggml, total, opportunistic=opportunistic
-        )
-
-    if effective_codec is not None:
-        c_requested = max(1, effective_codec)
-        c_threads = min(c_requested, total - 1)
-        g_threads = (
-            total
-            if (opportunistic and 2 < total <= 4 and c_threads == 1)
-            else max(1, total - c_threads)
-        )
-        return g_threads, c_threads
-
-    if effective_ggml is not None:
-        g_requested = max(1, effective_ggml)
-        g_max = total if (opportunistic and 2 < total <= 4) else total - 1
-        g_threads = min(g_requested, g_max)
-        c_threads = (
-            1
-            if (opportunistic and 2 < total <= 4 and g_threads == total)
-            else max(1, total - g_threads)
-        )
-        return g_threads, c_threads
-
-    return None
-
-
-def resolve_zerotts_thread_budget(
-    total_threads: int,
-    *,
-    pipelined: bool = True,
-    codec_threads: int | None = None,
-    ggml_threads: int | None = None,
-    opportunistic: bool = True,
-) -> tuple[int, int]:
-    """Dynamically allocate CPU threads between GGML frame generation and ONNX codec.
-
-    When pipelined streaming overlaps GGML autoregression with ONNX codec decoding,
-    allocating full threads to both causes severe thread oversubscription on many-core systems.
-    The codec decodes in short bursts (one ~1.28 s slice every 16 frames), which makes it
-    attractive to oversubscribe a <= 4-core device: give GGML every core and let the codec
-    borrow one briefly (opportunistic=True).
-
-    All shipped builds use ggml's OpenMP backend. Edge devices scale GGML poorly
-    with fewer threads, so giving every core to GGML and letting the mostly-idle
-    codec thread share one remains the default on <= 4 cores until an on-device
-    A/B shows otherwise.
-
-    Strict partitioning (ggml + codec <= total_threads) is enforced with opportunistic=False,
-    allowing callers on resource-constrained or strict-quota systems to retain strict budgeting.
-
-    Note on single-core systems: When pipelined is True and total_threads <= 1,
-    strict budget compliance is impossible because both runtimes require at least 1 thread.
-    In this case, (1, 1) is returned as an explicit minimum-runnable fallback; engines
-    should disable pipelining on single-thread systems to avoid concurrent thread contention.
-
-    Args:
-        total_threads: Total CPU threads budget available for the engine (at least 1).
-        pipelined: Whether frame generation and codec decoding run concurrently.
-        codec_threads: Optional explicit override for MOSS ONNX decoder threads.
-        ggml_threads: Optional explicit override for GGML autoregressive transformer threads.
-        opportunistic: Whether to allow opportunistic 1-thread oversubscription on <= 4 cores.
+        total_threads: Total CPU threads budget (at least 1).
 
     Returns:
         Tuple of (ggml_threads, codec_threads), both >= 1.
     """
     total = max(1, total_threads)
-    effective_codec = (
-        codec_threads
-        if codec_threads is not None
-        else _read_env_thread_override(ZeroTtsEnv.CODEC_THREADS)
-    )
-    effective_ggml = (
-        ggml_threads
-        if ggml_threads is not None
-        else _read_env_thread_override(ZeroTtsEnv.GGML_THREADS)
-    )
-
-    if not pipelined:
-        c_threads = (
-            max(1, effective_codec)
-            if effective_codec is not None
-            else _default_non_pipelined_codec_threads(total)
-        )
-        g_threads = max(1, effective_ggml) if effective_ggml is not None else total
-        return g_threads, c_threads
-
-    if total <= 1:
+    if total == 1:
         return 1, 1
-
-    explicit = _resolve_explicit_pipelined_threads(
-        effective_codec, effective_ggml, total, opportunistic=opportunistic
-    )
-    if explicit is not None:
-        return explicit
-
-    if total <= 2:
-        return 1, 1
-
-    if total <= 4:
-        return (total, 1) if opportunistic else (total - 1, 1)
-
-    c_threads = _default_pipelined_codec_threads(total)
-    return total - c_threads, c_threads
+    codec = total // 2
+    return total - codec, codec
 
 
 def _init_null_voice_embedding(model_dir: Path, hp: _ZeroTtsHParams) -> np.ndarray:
@@ -1105,8 +926,6 @@ def _init_null_voice_embedding(model_dir: Path, hp: _ZeroTtsHParams) -> np.ndarr
 def _resolve_engine_options(
     num_threads: int,
     pipelined: bool | None,
-    codec_threads: int | None,
-    opportunistic: bool = True,
     max_codebooks: int | None = None,
 ) -> tuple[int, bool, int, int, int]:
     """Resolve runtime threading, pipelining, and codebook depth flags.
@@ -1114,8 +933,6 @@ def _resolve_engine_options(
     Args:
         num_threads: Requested CPU thread count.
         pipelined: Pipelining override.
-        codec_threads: Codec thread count override.
-        opportunistic: Whether to allow opportunistic thread budgeting on <= 4 cores.
         max_codebooks: Optional upper bound on generated acoustic codebooks.
 
     Returns:
@@ -1125,12 +942,7 @@ def _resolve_engine_options(
     effective_pipelined = True if pipelined is None else pipelined
     is_pipelined = effective_pipelined and total_threads > 1
 
-    ggml_thr, codec_thr = resolve_zerotts_thread_budget(
-        total_threads,
-        pipelined=is_pipelined,
-        codec_threads=codec_threads,
-        opportunistic=opportunistic,
-    )
+    ggml_thr, codec_thr = resolve_zerotts_thread_budget(total_threads)
 
     if max_codebooks is not None:
         effective_cbks = max(ZeroTtsCodebook.MIN, min(ZeroTtsCodebook.MAX, max_codebooks))
@@ -1182,10 +994,8 @@ class ZeroTtsGgmlEngine:
         num_threads: int = 0,
         custom_lib_path: Path | None = None,
         seed: int = 1234,
-        codec_threads: int | None = None,
         pipelined: bool | None = None,
         codec_int8: bool | None = None,
-        opportunistic: bool = True,
         max_codebooks: int | None = None,
     ) -> None:
         """Initialize the ZeroTTS GGML engine from local weights and configurations.
@@ -1197,10 +1007,8 @@ class ZeroTtsGgmlEngine:
             num_threads: CPU thread count for inference.
             custom_lib_path: Optional explicit path to libzerotts.so.
             seed: Default random generator seed for deterministic frame sampling.
-            codec_threads: Optional CPU thread count for MOSS ONNX decoder.
             pipelined: Whether to overlap GGML frame synthesis and ONNX codec decoding.
             codec_int8: Optional override for MOSS neural codec INT8 precision.
-            opportunistic: Whether to allow opportunistic thread budgeting on <= 4 cores.
             max_codebooks: Optional upper bound on generated acoustic codebooks.
 
         Raises:
@@ -1224,8 +1032,6 @@ class ZeroTtsGgmlEngine:
         ) = _resolve_engine_options(
             num_threads=num_threads,
             pipelined=pipelined,
-            codec_threads=codec_threads,
-            opportunistic=opportunistic,
             max_codebooks=max_codebooks,
         )
         self.codec_int8: bool = resolve_zerotts_codec_int8(
@@ -1446,6 +1252,9 @@ class ZeroTtsGgmlEngine:
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_options.intra_op_num_threads = self.codec_threads
         sess_options.inter_op_num_threads = 1
+        # Sleep idle workers so they do not steal GGML cores between decodes.
+        sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
         return ort.InferenceSession(
             str(int8_step_path),
             sess_options=sess_options,
