@@ -189,7 +189,6 @@ def _init_zerotts_from_config(
     voices: tuple[ZeroTtsVoiceSpec, ...],
     *,
     zerotts_resolution: ZeroTtsModelResolution | None = None,
-    opportunistic: bool | None = None,
     max_codebooks: int | None = None,
 ) -> TTSEngine:
     """Initialize ZeroTTS engine respecting server configuration and thread policies.
@@ -200,17 +199,13 @@ def _init_zerotts_from_config(
         cpu_threads: Allocated CPU thread count.
         voices: Configured ZeroTTS voices.
         zerotts_resolution: Optional resolved model resolution structure.
-        opportunistic: Optional explicit override for opportunistic thread budgeting.
         max_codebooks: Optional explicit override for maximum acoustic codebooks.
 
     Returns:
         Configured TTSEngine instance.
     """
-    opt_override = server_config.zerotts_opportunistic if opportunistic is None else opportunistic
     cbk_override = server_config.zerotts_max_codebooks if max_codebooks is None else max_codebooks
     extra_kwargs: dict[str, Any] = {}
-    if opportunistic is not None or not opt_override:
-        extra_kwargs["opportunistic"] = opt_override
     if cbk_override is not None:
         extra_kwargs["max_codebooks"] = cbk_override
 
@@ -242,7 +237,6 @@ def _initialize_configured_tts(
     all_voices: tuple[NghiTtsVoiceSpec | ZeroTtsVoiceSpec, ...] | None = None,
     max_loaded_voices: int | None = None,
     zerotts_resolution: ZeroTtsModelResolution | None = None,
-    opportunistic: bool | None = None,
 ) -> TTSEngine:
     """Initialize the configured TTS engine according to selected engine."""
     selected_voices = server_config.tts_voices if voices is None else voices
@@ -255,7 +249,6 @@ def _initialize_configured_tts(
             cpu_threads,
             zerotts_voices,
             zerotts_resolution=zerotts_resolution,
-            opportunistic=opportunistic,
         )
     nghitts_voices = tuple(v for v in selected_voices if isinstance(v, NghiTtsVoiceSpec))
     configured_nghitts = (

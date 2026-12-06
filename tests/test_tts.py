@@ -2286,7 +2286,7 @@ async def test_acquire_output_slot_renews_timeout_when_write_progress_follows_pa
         _acquire_output_slot(slots, abort, pause_done, timeout, pause_progress)
     )
 
-    assert delivered is False
+    assert not delivered
     await asyncio.wait_for(renewed.wait(), timeout=1)
     assert not acquire.done()
 
@@ -2354,23 +2354,35 @@ async def test_acquire_output_slot_consumes_progress_after_a_timeout_race(
     assert all(task.done() for task in first_tasks)
 
 
-async def test_tts_producer_cancellation_frees_the_lock_and_the_consumer() -> None:
+async def test_tts_producer_cancellation_frees_the_lock_and_the_consumer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Test cancelling inference never strands the shared lock or its waiting consumer."""
     lock = asyncio.Lock()
     engine = FakeTTS([np.zeros(2048, dtype=np.float32) for _ in range(6)])
     handler, _ = make_handler(engine, lock=lock)
-    request = asyncio.create_task(handler.handle_event(Synthesize(text="Cancel").event()))
 
-    producer: asyncio.Task[None] | None = None
-    for _ in range(500):
-        await asyncio.sleep(0)
-        producer = next(
-            (task for task in asyncio.all_tasks() if task.get_name() == "TTS inference producer"),
-            None,
-        )
-        if producer is not None:
-            break
-    assert producer is not None
+    # The handler reaches the producer only after a thread-pool cache lookup, so
+    # record the task instead of polling: a busy executor would outlast a
+    # yield-only loop even though the producer is about to start.
+    producer_tasks: list[asyncio.Task[Any]] = []
+    producer_started = asyncio.Event()
+    original_produce = TTSEventHandler._produce_audio
+
+    async def record_producer(handler_self: TTSEventHandler, *args: Any, **kwargs: Any) -> None:
+        """Record the producer task before it can finish."""
+        task = asyncio.current_task()
+        if task is not None:
+            producer_tasks.append(task)
+        producer_started.set()
+        await original_produce(handler_self, *args, **kwargs)
+
+    monkeypatch.setattr(TTSEventHandler, "_produce_audio", record_producer)
+
+    request = asyncio.create_task(handler.handle_event(Synthesize(text="Cancel").event()))
+    await asyncio.wait_for(producer_started.wait(), timeout=5)
+    assert len(producer_tasks) == 1
+    producer = producer_tasks[0]
 
     # Cancel repeatedly: a second cancellation lands while cleanup is already running.
     producer.cancel()
@@ -2828,50 +2840,6 @@ def test_initialize_zerotts_initializes_engine(
         voices=(DEFAULT_ZEROTTS_VOICE,),
         num_threads=3,
         custom_lib_path=None,
-    )
-
-
-def test_initialize_zerotts_forwards_pipelined_parameter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Test initialize_zerotts forwards explicit pipelined parameter to engine."""
-    fake_engine = FakeTTS(sample_rate=ZeroTtsAudio.SAMPLE_RATE)
-    engine_cls = Mock(return_value=fake_engine)
-    monkeypatch.setattr("wyoming_vietnamese.zerotts_engine.ZeroTtsGgmlEngine", engine_cls)
-    monkeypatch.setattr(
-        "wyoming_vietnamese.tts_model.detect_cpu_variant", lambda: ZeroTtsVariant.AVX2
-    )
-
-    initialize_zerotts(tmp_path, (DEFAULT_ZEROTTS_VOICE,), num_threads=4, pipelined=False)
-    engine_cls.assert_called_once_with(
-        model_dir=tmp_path,
-        gguf_path=tmp_path / ZeroTtsDirectory.GGUF / ZeroTtsFile.DEFAULT_GGUF_MODEL,
-        voices=(DEFAULT_ZEROTTS_VOICE,),
-        num_threads=4,
-        custom_lib_path=None,
-        pipelined=False,
-    )
-
-
-def test_initialize_zerotts_forwards_opportunistic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Test initialize_zerotts forwards opportunistic parameter to engine."""
-    fake_engine = FakeTTS(sample_rate=ZeroTtsAudio.SAMPLE_RATE)
-    engine_cls = Mock(return_value=fake_engine)
-    monkeypatch.setattr("wyoming_vietnamese.zerotts_engine.ZeroTtsGgmlEngine", engine_cls)
-    monkeypatch.setattr(
-        "wyoming_vietnamese.tts_model.detect_cpu_variant", lambda: ZeroTtsVariant.AVX2
-    )
-
-    initialize_zerotts(tmp_path, (DEFAULT_ZEROTTS_VOICE,), num_threads=4, opportunistic=False)
-    engine_cls.assert_called_once_with(
-        model_dir=tmp_path,
-        gguf_path=tmp_path / ZeroTtsDirectory.GGUF / ZeroTtsFile.DEFAULT_GGUF_MODEL,
-        voices=(DEFAULT_ZEROTTS_VOICE,),
-        num_threads=4,
-        custom_lib_path=None,
-        opportunistic=False,
     )
 
 
@@ -3976,8 +3944,8 @@ def test_nghitts_iterator_skips_phonemization_for_punctuation_only(
     assert isinstance(worker, _NghiAudioIterator)
     assert not list(worker)
     assert worker.empty_text is True
-    assert calls == []
-    assert native.calls == []
+    assert not calls
+    assert not native.calls
 
 
 def test_nghitts_iterator_rejects_missing_phonemes_for_speakable_text(

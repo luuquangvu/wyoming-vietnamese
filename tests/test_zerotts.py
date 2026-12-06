@@ -61,8 +61,6 @@ from wyoming_vietnamese.zerotts_engine import (
 @pytest.fixture(autouse=True)
 def _clear_zerotts_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clear ambient ZeroTTS environment variables before test execution."""
-    monkeypatch.delenv(ZeroTtsEnv.CODEC_THREADS, raising=False)
-    monkeypatch.delenv(ZeroTtsEnv.GGML_THREADS, raising=False)
     monkeypatch.delenv(ZeroTtsEnv.MAX_CODEBOOKS, raising=False)
     monkeypatch.delenv(ZeroTtsEnv.QUALITY, raising=False)
 
@@ -808,10 +806,7 @@ def _setup_engine_fixture(
     tmp_path: Path,
     num_threads: int = 2,
     *,
-    pipelined: bool | None = None,
     codec_int8: bool | None = None,
-    opportunistic: bool = True,
-    codec_threads: int | None = None,
     max_codebooks: int | None = None,
 ) -> tuple[ZeroTtsGgmlEngine, MagicMock, MagicMock, Mock]:
     """Helper creating a test ZeroTtsGgmlEngine with mocked dependencies."""
@@ -852,10 +847,7 @@ def _setup_engine_fixture(
             gguf_path=gguf_path,
             voices=voices,
             num_threads=num_threads,
-            pipelined=pipelined,
             codec_int8=codec_int8,
-            opportunistic=opportunistic,
-            codec_threads=codec_threads,
             max_codebooks=max_codebooks,
         )
 
@@ -940,7 +932,7 @@ def test_zerotts_engine_lifecycle_and_inference(tmp_path: Path) -> None:
     # Empty body tokens report an empty segment before ZeroTTS wraps BOS and EOT.
     fake_tokenizer.return_value = []
     empty_iterator = engine.infer_stream("", voice="Mai Chi")
-    assert list(empty_iterator) == []
+    assert not list(empty_iterator)
     assert getattr(empty_iterator, "empty_text", False) is True
     fake_tokenizer.return_value = [1, 2, 3]
 
@@ -1039,7 +1031,7 @@ def test_zerotts_engine_logs_native_timing_deltas_without_reset(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Test cumulative counters are logged as per-segment deltas when reset is missing."""
-    engine, fake_cdll, _, _ = _setup_engine_fixture(tmp_path, pipelined=False)
+    engine, fake_cdll, _, _ = _setup_engine_fixture(tmp_path, num_threads=1)
     del fake_cdll.zerotts_reset_timings
     assert not hasattr(fake_cdll, "zerotts_reset_timings")
 
@@ -1182,7 +1174,7 @@ def test_zerotts_engine_reports_empty_body_before_wrapped_ids(tmp_path: Path) ->
     fake_tokenizer.return_value = np.asarray([1, 2], dtype=np.int32)
 
     iterator = engine.infer_stream_normalized("Xin chào", voice="Mai Chi")
-    assert list(iterator) == []
+    assert not list(iterator)
     assert getattr(iterator, "empty_text", False) is True
     fake_cdll.zerotts_begin.assert_not_called()
 
@@ -1193,7 +1185,7 @@ def test_zerotts_engine_treats_punctuation_only_text_as_empty(tmp_path: Path) ->
     fake_tokenizer.encode_body.side_effect = lambda text: [1, 2, 3]
 
     iterator = engine.infer_stream_normalized("...", voice="Mai Chi")
-    assert list(iterator) == []
+    assert not list(iterator)
     assert getattr(iterator, "empty_text", False) is True
     fake_cdll.zerotts_begin.assert_not_called()
     fake_stream_decoder.close.assert_not_called()
@@ -1600,7 +1592,7 @@ def test_zerotts_engine_generate_code_frames_skips_frame_after_cancellation(
 
     monkeypatch.setattr(engine, "_execute_frame_step", cancel_during_frame)
 
-    assert list(engine._generate_code_frames(stop_event)) == []
+    assert not list(engine._generate_code_frames(stop_event))
     fake_cdll.zerotts_advance.assert_not_called()
 
 
@@ -1612,7 +1604,7 @@ def test_zerotts_engine_generate_code_frames_ends_when_shutdown_detaches_context
     stop_event = _CancelAfterChecksEvent()
     engine._ctx = None
 
-    assert list(engine._generate_code_frames(stop_event)) == []
+    assert not list(engine._generate_code_frames(stop_event))
     assert stop_event.checks == 2
 
 
@@ -1665,9 +1657,9 @@ def test_zerotts_engine_decoder_exception_closes_decoder(tmp_path: Path) -> None
 def test_zerotts_engine_non_pipelined_synthesis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test synthesis with pipelined=False runs synchronously and closes decoder."""
-    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    """Test single-thread synthesis runs synchronously and closes the decoder."""
+    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     mock_thread = Mock()
     monkeypatch.setattr(threading, "Thread", mock_thread)
 
@@ -1972,8 +1964,8 @@ def test_zerotts_engine_deferred_stream_close_during_sequential_decode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Test close is bounded while sequential decoding uses the native context."""
-    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     monkeypatch.setattr(
         "wyoming_vietnamese.zerotts_engine._WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         0.05,
@@ -2018,8 +2010,8 @@ def test_zerotts_engine_deferred_stream_close_during_sequential_decode(
     next_thread.join(timeout=2.0)
     assert not next_thread.is_alive()
     assert fake_stream_decoder.close.called
-    assert chunks == []
-    assert outcome == []
+    assert not chunks
+    assert not outcome
 
 
 def test_zerotts_engine_deferred_stream_close_during_active_next(
@@ -2080,8 +2072,8 @@ def test_zerotts_engine_deferred_stream_close_during_active_next(
 
     assert not next_thread.is_alive()
     assert fake_stream_decoder.close.called
-    assert chunks == []
-    assert outcome == []
+    assert not chunks
+    assert not outcome
 
 
 def test_zerotts_engine_close_during_decoder_creation_skips_producer(
@@ -2653,7 +2645,7 @@ def test_zerotts_engine_sequential_completion_claims_pending_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Test the sequential completion branch frees a detached context after done."""
-    engine, fake_cdll, _, _ = _setup_engine_fixture(tmp_path, pipelined=False)
+    engine, fake_cdll, _, _ = _setup_engine_fixture(tmp_path, num_threads=1)
     done = threading.Event()
     ctx = engine._ctx
     assert ctx is not None
@@ -2782,8 +2774,8 @@ def test_zerotts_engine_close_defers_free_until_pending_operation_completes(
 
 def test_zerotts_engine_close_closes_a_suspended_sequential_session(tmp_path: Path) -> None:
     """Test close on the owning thread closes a paused session instead of joining itself."""
-    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     stream = engine.infer_stream("Xin chào Việt Nam", voice="Mai Chi")
     assert next(stream) is not None
     assert engine._busy_worker is threading.current_thread()
@@ -2800,8 +2792,8 @@ def test_zerotts_engine_close_closes_a_suspended_sequential_session(tmp_path: Pa
 
 def test_zerotts_engine_close_frees_context_when_decoder_close_fails(tmp_path: Path) -> None:
     """Test a decoder close error does not skip native context cleanup."""
-    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     stream = engine.infer_stream("Xin chào Việt Nam", voice="Mai Chi")
     assert next(stream) is not None
     fake_stream_decoder.close.side_effect = RuntimeError("decoder close failed")
@@ -2817,8 +2809,8 @@ def test_zerotts_engine_close_frees_context_when_decoder_close_fails(tmp_path: P
 
 def test_zerotts_engine_rejects_a_second_stream_on_the_same_thread(tmp_path: Path) -> None:
     """Test a stream cannot reuse a context reserved by another stream on its thread."""
-    engine, _, _, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     first = engine.infer_stream("Xin chào", voice="Mai Chi")
     assert next(first) is not None
 
@@ -2836,8 +2828,8 @@ def test_zerotts_engine_close_from_another_thread_closes_a_suspended_session(
     tmp_path: Path,
 ) -> None:
     """Test shutdown on another thread cancels and closes a suspended session."""
-    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     stream = engine.infer_stream("Xin chào Việt Nam", voice="Mai Chi")
     assert next(stream) is not None
 
@@ -2856,8 +2848,8 @@ def test_zerotts_engine_close_from_another_thread_closes_a_suspended_session(
 
 def test_zerotts_engine_abandoned_stream_closes_on_finalize(tmp_path: Path) -> None:
     """Test dropping a suspended stream closes its session and reservation."""
-    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     stream = engine.infer_stream("Xin chào Việt Nam", voice="Mai Chi")
     assert next(stream) is not None
 
@@ -2874,8 +2866,8 @@ def test_zerotts_engine_abandoned_stream_finalizer_hands_off_cleanup(
     tmp_path: Path,
 ) -> None:
     """Test finalization hands off cleanup instead of taking the busy lock inline."""
-    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     stream = engine.infer_stream("Xin chào Việt Nam", voice="Mai Chi")
     assert next(stream) is not None
 
@@ -2911,8 +2903,8 @@ def test_zerotts_engine_abandoned_stream_retains_cleanup_when_thread_start_fails
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Test a failed finalizer thread keeps the session for a later drain."""
-    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, fake_cdll, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     stream = engine.infer_stream("Xin chào Việt Nam", voice="Mai Chi")
     assert next(stream) is not None
 
@@ -2934,8 +2926,8 @@ def test_zerotts_engine_abandoned_stream_retains_cleanup_when_thread_start_fails
 
 def test_zerotts_engine_drain_retains_a_busy_abandoned_stream(tmp_path: Path) -> None:
     """Test draining keeps a session whose active next() still owns its lock."""
-    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path)
-    engine.pipelined = False
+    engine, _, fake_stream_decoder, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine.pipelined is False
     stream = engine.infer_stream("Xin chào Việt Nam", voice="Mai Chi")
     assert next(stream) is not None
 
@@ -2979,7 +2971,7 @@ def test_zerotts_engine_abandoned_unstarted_stream_skips_cleanup(
     del stream
     gc.collect()
 
-    assert scheduled == []
+    assert not scheduled
     fake_stream_decoder.close.assert_not_called()
     fake_cdll.zerotts_free.assert_not_called()
 
@@ -5233,110 +5225,30 @@ def test_build_zerotts_handle_build_signals_context_manager() -> None:
         (-4, 1, 1),
         (1, 1, 1),
         (2, 1, 1),
-        (3, 3, 1),
-        (4, 4, 1),
-        (5, 3, 2),
-        (6, 4, 2),
-        (8, 6, 2),
-        (10, 7, 3),
-        (12, 9, 3),
-        (16, 12, 4),
-        (20, 16, 4),
-    ],
-)
-def test_resolve_zerotts_thread_budget_pipelined(
-    total_threads: int, expected_ggml: int, expected_codec: int
-) -> None:
-    """Test dynamic thread budget allocation under pipelined streaming."""
-    ggml, codec = resolve_zerotts_thread_budget(total_threads, pipelined=True)
-    assert ggml == expected_ggml
-    assert codec == expected_codec
-    if total_threads in {3, 4}:
-        assert ggml + codec == total_threads + 1
-    elif total_threads >= 2:
-        assert ggml + codec <= total_threads
-
-
-@pytest.mark.parametrize(
-    ("total_threads", "expected_ggml", "expected_codec"),
-    [
-        (0, 1, 1),
-        (-4, 1, 1),
-        (1, 1, 1),
-        (2, 1, 1),
         (3, 2, 1),
-        (4, 3, 1),
+        (4, 2, 2),
         (5, 3, 2),
-        (6, 4, 2),
-        (8, 6, 2),
-        (10, 7, 3),
-        (12, 9, 3),
-        (16, 12, 4),
-        (20, 16, 4),
+        (6, 3, 3),
+        (8, 4, 4),
+        (10, 5, 5),
+        (12, 6, 6),
+        (16, 8, 8),
+        (20, 10, 10),
     ],
 )
-def test_resolve_zerotts_thread_budget_strict(
+def test_resolve_zerotts_thread_budget_default(
     total_threads: int, expected_ggml: int, expected_codec: int
 ) -> None:
-    """Test strict thread budget allocation under pipelined streaming (opportunistic=False)."""
-    ggml, codec = resolve_zerotts_thread_budget(total_threads, pipelined=True, opportunistic=False)
+    """Test the balanced default split."""
+    ggml, codec = resolve_zerotts_thread_budget(total_threads)
     assert ggml == expected_ggml
     assert codec == expected_codec
     if total_threads >= 2:
-        assert ggml + codec <= total_threads
+        assert ggml + codec == total_threads
 
 
-def test_resolve_zerotts_thread_budget_custom_codec_override() -> None:
-    """Test explicit codec thread count overrides dynamic calculation."""
-    # Standard override within budget
-    ggml, codec = resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=2)
-    assert ggml == 2
-    assert codec == 2
-
-    # Non-positive override clamps to 1; under opportunistic budgeting on 4 cores, GGML gets 4
-    ggml, codec = resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=0)
-    assert ggml == 4
-    assert codec == 1
-
-    ggml, codec = resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=-2)
-    assert ggml == 4
-    assert codec == 1
-
-    # Override >= total budget preserves the budget limit (codec capped at total - 1)
-    ggml, codec = resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=4)
-    assert ggml == 1
-    assert codec == 3
-    assert ggml + codec <= 4
-
-    ggml, codec = resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=10)
-    assert ggml == 1
-    assert codec == 3
-    assert ggml + codec <= 4
-
-    # Budget of 1 thread always yields (1, 1)
-    ggml, codec = resolve_zerotts_thread_budget(1, pipelined=True, codec_threads=4)
-    assert ggml == 1
-    assert codec == 1
-
-
-def test_resolve_zerotts_thread_budget_non_pipelined() -> None:
-    """Test non-pipelined thread allocation gives full budget to GGML."""
-    assert resolve_zerotts_thread_budget(1, pipelined=False) == (1, 1)
-    assert resolve_zerotts_thread_budget(2, pipelined=False) == (2, 1)
-    assert resolve_zerotts_thread_budget(4, pipelined=False) == (4, 2)
-    assert resolve_zerotts_thread_budget(8, pipelined=False) == (8, 4)
-    assert resolve_zerotts_thread_budget(16, pipelined=False) == (16, 4)
-
-    # Explicit codec override
-    assert resolve_zerotts_thread_budget(4, pipelined=False, codec_threads=3) == (4, 3)
-    assert resolve_zerotts_thread_budget(4, pipelined=False, codec_threads=0) == (4, 1)
-    assert resolve_zerotts_thread_budget(4, pipelined=False, codec_threads=-1) == (4, 1)
-
-
-def test_zerotts_engine_dynamic_thread_allocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Test ZeroTtsGgmlEngine sets up dynamic thread allocation across configurations."""
+def test_zerotts_engine_balanced_thread_allocation(tmp_path: Path) -> None:
+    """Test ZeroTtsGgmlEngine uses the balanced thread split."""
     # Explicit 2 threads
     engine, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=2)
     assert engine.threads == 1
@@ -5351,66 +5263,35 @@ def test_zerotts_engine_dynamic_thread_allocation(
     assert engine_single.total_threads == 1
     assert engine_single.pipelined is False
 
-    # Auto thread detection with num_threads=0, resolving to 4 threads (opportunistic)
+    # Auto thread detection with num_threads=0, resolving to 4 threads
     with patch("wyoming_vietnamese.zerotts_engine.resolve_cpu_threads", return_value=4):
         engine_auto, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=0)
         assert engine_auto.total_threads == 4
-        assert engine_auto.threads == 4
-        assert engine_auto.codec_threads == 1
+        assert engine_auto.threads == 2
+        assert engine_auto.codec_threads == 2
         assert engine_auto.pipelined is True
-
-        # Strict budget opt-out with opportunistic=False
-        engine_strict, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=0, opportunistic=False)
-        assert engine_strict.total_threads == 4
-        assert engine_strict.threads == 3
-        assert engine_strict.codec_threads == 1
-        assert engine_strict.pipelined is True
-
-        # Strict budget with explicit codec_threads override
-        engine_codec, _, _, _ = _setup_engine_fixture(
-            tmp_path, num_threads=0, codec_threads=2, opportunistic=False
-        )
-        assert engine_codec.total_threads == 4
-        assert engine_codec.threads == 2
-        assert engine_codec.codec_threads == 2
-        assert engine_codec.pipelined is True
-
-        # Strict budget with explicit ZEROTTS_GGML_THREADS override
-        monkeypatch.setenv(ZeroTtsEnv.GGML_THREADS, "2")
-        engine_ggml, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=0, opportunistic=False)
-        assert engine_ggml.total_threads == 4
-        assert engine_ggml.threads == 2
-        assert engine_ggml.codec_threads == 2
-        assert engine_ggml.pipelined is True
-        monkeypatch.delenv(ZeroTtsEnv.GGML_THREADS, raising=False)
 
     # Negative thread count raises ValueError
     with pytest.raises(ValueError, match="configured threads must not be negative"):
         _setup_engine_fixture(tmp_path, num_threads=-1)
 
 
-def test_zerotts_engine_pipelining_explicit_override(tmp_path: Path) -> None:
-    """Test ZeroTtsGgmlEngine respects explicit pipelined argument."""
+def test_zerotts_engine_pipelining_follows_thread_budget(tmp_path: Path) -> None:
+    """Test pipelining is derived from the thread budget and cannot be overridden."""
+    # A multi-thread budget always pipelines with the balanced split.
+    engine, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=4)
+    assert engine.pipelined is True
+    assert engine.threads == 2
+    assert engine.codec_threads == 2
 
-    def _create_engine(*, pipelined: bool | None = None) -> ZeroTtsGgmlEngine:
-        engine, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=4, pipelined=pipelined)
-        return engine
+    # A single-thread budget has no second core to overlap, so it runs sequentially.
+    engine_single, _, _, _ = _setup_engine_fixture(tmp_path, num_threads=1)
+    assert engine_single.pipelined is False
 
-    # Default is pipelined (when total_threads > 1, opportunistic allocates 4 to GGML)
-    engine_default = _create_engine()
-    assert engine_default.pipelined is True
-    assert engine_default.threads == 4
-    assert engine_default.codec_threads == 1
-
-    # Explicit pipelined=False dedicates all threads to GGML
-    engine_off = _create_engine(pipelined=False)
-    assert engine_off.pipelined is False
-    assert engine_off.threads == 4
-    assert engine_off.codec_threads == 2
-
-    # Explicit pipelined=True enables pipelining
-    engine_on = _create_engine(pipelined=True)
-    assert engine_on.pipelined is True
+    # Mutating the derived flag would desynchronize it from the native context
+    # and codec thread split, so it must stay read-only.
+    with pytest.raises(AttributeError):
+        object.__setattr__(engine, "pipelined", False)
 
 
 def test_zerotts_engine_inplace_tensor_reuse_and_zero_copy_buffers(tmp_path: Path) -> None:
@@ -5486,96 +5367,6 @@ def test_zerotts_engine_inplace_tensor_reuse_and_zero_copy_buffers(tmp_path: Pat
     assert fake_seq_stream.close.called
 
 
-def test_resolve_zerotts_thread_budget_ggml_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test dynamic thread allocation with ggml_threads and environment variables."""
-    # Explicit ggml_threads override (opportunistic allows up to total threads for N <= 4)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=2) == (2, 2)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=10) == (4, 1)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=0) == (1, 3)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=-2) == (1, 3)
-    assert resolve_zerotts_thread_budget(1, pipelined=True, ggml_threads=2) == (1, 1)
-
-    # Explicit codec_threads override (under opportunistic, c_threads=1 gives ggml=4)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=0) == (4, 1)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=-3) == (4, 1)
-
-    # Explicit override coverage for 3-thread boundary and codec_threads > 1
-    assert resolve_zerotts_thread_budget(3, pipelined=True, codec_threads=1) == (3, 1)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, codec_threads=2) == (2, 2)
-    assert resolve_zerotts_thread_budget(3, pipelined=True, ggml_threads=3) == (3, 1)
-    assert resolve_zerotts_thread_budget(3, pipelined=True, ggml_threads=2) == (2, 1)
-
-    # Both ggml_threads and codec_threads specified
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=2, codec_threads=1) == (
-        2,
-        1,
-    )
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=3, codec_threads=2) == (
-        2,
-        2,
-    )
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=5, codec_threads=5) == (
-        1,
-        3,
-    )
-    # Both overrides with opportunistic mode (preserves (4, 1) and (3, 1))
-    assert resolve_zerotts_thread_budget(4, pipelined=True, ggml_threads=4, codec_threads=1) == (
-        4,
-        1,
-    )
-    assert resolve_zerotts_thread_budget(
-        4, pipelined=True, ggml_threads=4, codec_threads=1, opportunistic=False
-    ) == (3, 1)
-    assert resolve_zerotts_thread_budget(3, pipelined=True, ggml_threads=3, codec_threads=1) == (
-        3,
-        1,
-    )
-    assert resolve_zerotts_thread_budget(
-        3, pipelined=True, ggml_threads=3, codec_threads=1, opportunistic=False
-    ) == (2, 1)
-
-    # Two-core overrides do not oversubscribe (total <= 2 stays within budget)
-    assert resolve_zerotts_thread_budget(2, pipelined=True, codec_threads=1) == (1, 1)
-    assert resolve_zerotts_thread_budget(2, pipelined=True, ggml_threads=2) == (1, 1)
-    assert resolve_zerotts_thread_budget(2, pipelined=True, ggml_threads=2, codec_threads=1) == (
-        1,
-        1,
-    )
-
-    # Strict budgeting policy (opportunistic=False)
-    assert resolve_zerotts_thread_budget(4, pipelined=True, opportunistic=False) == (3, 1)
-    assert resolve_zerotts_thread_budget(3, pipelined=True, opportunistic=False) == (2, 1)
-    assert resolve_zerotts_thread_budget(
-        4, pipelined=True, codec_threads=1, opportunistic=False
-    ) == (3, 1)
-    assert resolve_zerotts_thread_budget(
-        4, pipelined=True, ggml_threads=4, opportunistic=False
-    ) == (3, 1)
-    assert resolve_zerotts_thread_budget(
-        3, pipelined=True, ggml_threads=3, opportunistic=False
-    ) == (2, 1)
-
-    # Non-pipelined with ggml_threads / codec_threads
-    assert resolve_zerotts_thread_budget(4, pipelined=False, ggml_threads=3) == (3, 2)
-    assert resolve_zerotts_thread_budget(4, pipelined=False, ggml_threads=2, codec_threads=1) == (
-        2,
-        1,
-    )
-    assert resolve_zerotts_thread_budget(4, pipelined=False, ggml_threads=-1, codec_threads=0) == (
-        1,
-        1,
-    )
-
-    # Environment variables (valid and invalid fallbacks)
-    monkeypatch.setenv(ZeroTtsEnv.GGML_THREADS, "3")
-    monkeypatch.setenv(ZeroTtsEnv.CODEC_THREADS, "1")
-    assert resolve_zerotts_thread_budget(4, pipelined=True) == (3, 1)
-
-    monkeypatch.setenv(ZeroTtsEnv.GGML_THREADS, "invalid")
-    monkeypatch.setenv(ZeroTtsEnv.CODEC_THREADS, "-5")
-    assert resolve_zerotts_thread_budget(4, pipelined=True) == (4, 1)
-
-
 def test_zerotts_engine_codec_int8_binding_and_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5628,7 +5419,10 @@ def test_zerotts_engine_codec_int8_binding_and_fallback(
         mock_ort.assert_called_once()
         assert mock_ort.call_args[0][0] == str(int8_path)
         assert mock_ort.call_args.kwargs["providers"] == ["CPUExecutionProvider"]
-        assert mock_ort.call_args.kwargs["sess_options"] is not None
+        session_options = mock_ort.call_args.kwargs["sess_options"]
+        assert session_options is not None
+        assert session_options.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+        assert session_options.get_session_config_entry("session.inter_op.allow_spinning") == "0"
 
     # 3. codec_int8=True when INT8 asset is missing gracefully falls back to FP32
     int8_path.unlink()
@@ -5895,42 +5689,42 @@ def test_zerotts_resolve_engine_options_max_codebooks(monkeypatch: pytest.Monkey
     from wyoming_vietnamese.zerotts_engine import _resolve_engine_options
 
     # Explicit override within range
-    _, _, _, _, cbk = _resolve_engine_options(2, None, None, max_codebooks=10)
+    _, _, _, _, cbk = _resolve_engine_options(2, max_codebooks=10)
     assert cbk == 10
 
     # Explicit override clamped to minimum (4) and maximum (16)
-    _, _, _, _, cbk_min = _resolve_engine_options(2, None, None, max_codebooks=1)
+    _, _, _, _, cbk_min = _resolve_engine_options(2, max_codebooks=1)
     assert cbk_min == ZeroTtsCodebook.MIN
-    _, _, _, _, cbk_max = _resolve_engine_options(2, None, None, max_codebooks=32)
+    _, _, _, _, cbk_max = _resolve_engine_options(2, max_codebooks=32)
     assert cbk_max == ZeroTtsCodebook.MAX
 
     # Environment variable override
     monkeypatch.setenv(ZeroTtsEnv.MAX_CODEBOOKS, "8")
-    _, _, _, _, cbk_env = _resolve_engine_options(2, None, None)
+    _, _, _, _, cbk_env = _resolve_engine_options(2)
     assert cbk_env == 8
     monkeypatch.delenv(ZeroTtsEnv.MAX_CODEBOOKS, raising=False)
 
     # Edge CPU defaults to 12
     monkeypatch.setattr("wyoming_vietnamese.zerotts_engine.is_zerotts_edge_variant", lambda: True)
-    _, _, _, _, cbk_edge = _resolve_engine_options(2, None, None)
+    _, _, _, _, cbk_edge = _resolve_engine_options(2)
     assert cbk_edge == ZeroTtsCodebook.MEDIUM
 
     # Standard/desktop CPU defaults to 16
     monkeypatch.setattr("wyoming_vietnamese.zerotts_engine.is_zerotts_edge_variant", lambda: False)
-    _, _, _, _, cbk_desktop = _resolve_engine_options(2, None, None)
+    _, _, _, _, cbk_desktop = _resolve_engine_options(2)
     assert cbk_desktop == ZeroTtsCodebook.DEFAULT
 
     # Quality tier defaults when max_codebooks is not explicitly set
     monkeypatch.setenv(ZeroTtsEnv.QUALITY, "high")
-    _, _, _, _, cbk_q_high = _resolve_engine_options(2, None, None)
+    _, _, _, _, cbk_q_high = _resolve_engine_options(2)
     assert cbk_q_high == ZeroTtsCodebook.HIGH
 
     monkeypatch.setenv(ZeroTtsEnv.QUALITY, "medium")
-    _, _, _, _, cbk_q_med = _resolve_engine_options(2, None, None)
+    _, _, _, _, cbk_q_med = _resolve_engine_options(2)
     assert cbk_q_med == ZeroTtsCodebook.MEDIUM
 
     monkeypatch.setenv(ZeroTtsEnv.QUALITY, "low")
-    _, _, _, _, cbk_q_low = _resolve_engine_options(2, None, None)
+    _, _, _, _, cbk_q_low = _resolve_engine_options(2)
     assert cbk_q_low == ZeroTtsCodebook.LOW
     monkeypatch.delenv(ZeroTtsEnv.QUALITY, raising=False)
 

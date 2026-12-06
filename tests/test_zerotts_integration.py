@@ -158,13 +158,14 @@ def real_engine(request: pytest.FixtureRequest) -> Iterator[ZeroTtsGgmlEngine]:
     """Build a real engine for both streaming execution modes."""
     assets, library, gguf = _required_assets()
     requested_pipelined = bool(request.param)
+    # Pipelining is derived from the thread budget: two threads pipeline while
+    # one thread runs sequentially.
     engine = ZeroTtsGgmlEngine(
         model_dir=assets,
         gguf_path=gguf,
         voices=(ZEROTTS_VOICES_BY_ID["maichi"],),
-        num_threads=2,
+        num_threads=2 if requested_pipelined else 1,
         custom_lib_path=library,
-        pipelined=requested_pipelined,
     )
     if engine.pipelined is not requested_pipelined:
         total_threads = engine.total_threads

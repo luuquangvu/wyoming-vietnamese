@@ -53,6 +53,9 @@ DEPRECATED_SETTINGS = frozenset(
         "TTS_CACHE_MAX_MB",
         "TTS_CACHE_MAX_ITEM_MB",
         "TTS_SILENCE_JITTER_PERCENT",
+        "ZEROTTS_CODEC_THREADS",
+        "ZEROTTS_GGML_THREADS",
+        "ZEROTTS_OPPORTUNISTIC",
     }
 )
 
@@ -266,7 +269,6 @@ class ServerConfig:
     tts_cache_enabled: bool = True
     stt_engine: str = DEFAULT_STT_ENGINE
     zerotts_model: str = DEFAULT_ZEROTTS_AUTO
-    zerotts_opportunistic: bool = True
     zerotts_max_codebooks: int | None = None
     zerotts_quality: str = ZeroTtsQuality.AUTO
     max_tts_stream_seconds: float = DEFAULT_MAX_TTS_STREAM_SECONDS
@@ -380,7 +382,6 @@ class ServerConfig:
             tts_cache_enabled=get_env_bool("TTS_CACHE_ENABLED", True, env),
             zerotts_quality=zerotts_quality,
             zerotts_model=zerotts_model,
-            zerotts_opportunistic=get_env_bool(ZeroTtsEnv.OPPORTUNISTIC, True, env),
             zerotts_max_codebooks=_get_zerotts_max_codebooks(
                 env, quality=zerotts_quality, is_edge=is_zerotts_edge_variant()
             ),
