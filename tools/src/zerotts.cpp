@@ -46,7 +46,10 @@ static const int ZT_MAX_FRAMES = 1500;
 static const int ZT_MAX_TEXT   = 512;   // Backbone.max_text_len
 
 struct zt_norm { ggml_tensor * w = nullptr; ggml_tensor * b = nullptr; };
-struct zt_attn { ggml_tensor * q = nullptr, * k = nullptr, * v = nullptr, * o = nullptr; };
+struct zt_attn {
+    ggml_tensor * q = nullptr, * k = nullptr, * v = nullptr, * o = nullptr;
+    ggml_tensor * qkv = nullptr;  // stacked local projections, when their types match
+};
 struct zt_ffn  { ggml_tensor * up_w = nullptr, * up_b = nullptr,
                              * down_w = nullptr, * down_b = nullptr; };
 
@@ -166,11 +169,94 @@ static ggml_tensor * zt_layer_norm(ggml_context * c, ggml_tensor * x,
     return ggml_add(c, x, n.b);
 }
 
+static constexpr size_t ZT_INPUT_ROW_BYTES = 4352;  // 4096 columns in Q8_0
+
+// The synchronization saving is specific to GGML's OpenMP execution path.
+// Query the loaded backend: the wrapper and GGML can be built separately.
+static bool zt_use_fused_decode() {
+    static const bool enabled = [] {
+        auto reg = ggml_backend_cpu_reg();
+        auto features = reinterpret_cast<ggml_backend_get_features_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features"));
+        if (!features) return false;
+        for (auto f = features(reg); f && f->name; ++f) {
+            if (strcmp(f->name, "OPENMP") == 0) return strcmp(f->value, "1") == 0;
+        }
+        return false;
+    }();
+    return enabled;
+}
+
+static void zt_quantized_matvec(ggml_tensor * dst, int ith, int nth, void *) {
+    const ggml_tensor * w = dst->src[0];
+    const int cols = (int) w->ne[0];
+    const auto dot = ggml_get_type_traits_cpu(w->type)->vec_dot;
+    // Replicating this small conversion avoids a team barrier on every matvec.
+    // Contiguous, fixed row ranges also avoid inter-worker chunk scheduling.
+    alignas(64) uint8_t input[ZT_INPUT_ROW_BYTES];
+    ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(
+        (const float *) dst->src[1]->data, input, cols);
+    const auto * rows = (const uint8_t *) w->data;
+    const float * bias = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
+    float * out = (float *) dst->data;
+    const int64_t end = w->ne[1] * (ith + 1) / nth;
+    for (int64_t row = w->ne[1] * ith / nth; row < end; ++row) {
+        float value;
+        dot(cols, &value, 0, rows + w->nb[1] * row, 0, input, 0, 1);
+        out[row] = bias ? value + bias[row] : value;
+    }
+}
+
+// A local depth contributes one position, without RoPE or a mask. Each head
+// owns disjoint cache entries: append its K/V and score its query without a
+// team barrier between the writes and reads. Keep ggml's original F32 dot
+// kernel (including its accumulation order) and the graph's softmax.
+static void zt_local_scores(ggml_tensor * dst, int ith, int nth, void *) {
+    const float * qkv = (const float *) dst->src[0]->data;
+    float * keys = (float *) dst->src[1]->data;
+    float * values = (float *) dst->src[2]->data;
+    float * scores = (float *) dst->data;
+    const int positions = (int) dst->ne[0], heads = (int) dst->ne[2];
+    const int64_t width = dst->src[0]->ne[0] / 3;
+    const int channels = (int) (width / heads);
+    const int64_t capacity = dst->src[2]->ne[0] / width;
+    const int depth = positions - 1;
+    const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_F32)->vec_dot;
+    for (int h = ith; h < heads; h += nth) {
+        const int64_t offset = (int64_t) h * channels;
+        memcpy(keys + depth * width + offset, qkv + width + offset, channels * sizeof(float));
+        for (int64_t j = offset; j < offset + channels; ++j) {
+            values[j * capacity + depth] = qkv[2 * width + j];
+        }
+        for (int p = 0; p < positions; ++p) {
+            dot(channels, scores + h * positions + p, 0, keys + p * width + offset, 0,
+                qkv + offset, 0, 1);
+        }
+    }
+}
+
+static ggml_tensor * zt_linear(ggml_context * c, ggml_tensor * w, ggml_tensor * x,
+                               ggml_tensor * bias = nullptr) {
+    if (zt_use_fused_decode() && (w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q8_0) &&
+        ggml_get_type_traits_cpu(w->type)->nrows == 1 &&
+        ggml_is_matrix(w) && ggml_is_vector(x) && ggml_is_contiguous(x) &&
+        x->type == GGML_TYPE_F32 && x->ne[0] == w->ne[0] &&
+        ggml_row_size(GGML_TYPE_Q8_0, w->ne[0]) <= ZT_INPUT_ROW_BYTES &&
+        (!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
+                   ggml_is_vector(bias) && bias->ne[0] == w->ne[1]))) {
+        ggml_tensor * args[] = { w, x, bias };
+        return ggml_custom_4d(c, GGML_TYPE_F32, w->ne[1], 1, 1, 1, args, bias ? 3 : 2,
+                              zt_quantized_matvec, GGML_N_TASKS_MAX, nullptr);
+    }
+    ggml_tensor * y = ggml_mul_mat(c, w, x);
+    return bias ? ggml_add(c, y, bias) : y;
+}
+
 // nn.Sequential(Linear, SiLU, Dropout, Linear) — dropout is inference-inert.
 static ggml_tensor * zt_feed_forward(ggml_context * c, ggml_tensor * x, const zt_ffn & f) {
-    x = ggml_add(c, ggml_mul_mat(c, f.up_w, x), f.up_b);
+    x = zt_linear(c, f.up_w, x, f.up_b);
     x = ggml_silu(c, x);
-    return ggml_add(c, ggml_mul_mat(c, f.down_w, x), f.down_b);
+    return zt_linear(c, f.down_w, x, f.down_b);
 }
 
 static ggml_tensor * zt_rope(ggml_context * c, ggml_tensor * x, ggml_tensor * pos,
@@ -220,9 +306,19 @@ static ggml_tensor * zt_attn_cached(ggml_context * c, ggml_cgraph * gf,
     const int    d_head = d_model / n_head;
     const size_t es     = sizeof(float);
 
-    ggml_tensor * Q = ggml_reshape_3d(c, ggml_mul_mat(c, w.q, cur), d_head, n_head, n_tok);
-    ggml_tensor * K = ggml_reshape_3d(c, ggml_mul_mat(c, w.k, cur), d_head, n_head, n_tok);
-    ggml_tensor * V = ggml_mul_mat(c, w.v, cur);                      // (d_model, n_tok)
+    if (w.qkv) {  // only local, single-position graphs use stacked projections
+        ggml_tensor * args[] = { zt_linear(c, w.qkv, cur), k_cache, v_cache };
+        ggml_tensor * scores = ggml_custom_4d(c, GGML_TYPE_F32, n_kv, 1, n_head, 1, args, 3,
+                                              zt_local_scores, GGML_N_TASKS_MAX, nullptr);
+        scores = ggml_soft_max_ext(c, scores, nullptr, 1.0f / sqrtf((float) d_head), 0.0f);
+        ggml_tensor * values = ggml_view_3d(c, v_cache, n_kv, d_head, n_head,
+                                            es * n_ctx, es * n_ctx * d_head, 0);
+        ggml_tensor * out = ggml_cont_2d(c, ggml_mul_mat(c, values, scores), d_model, 1);
+        return zt_linear(c, w.o, out);
+    }
+    ggml_tensor * Q = ggml_reshape_3d(c, zt_linear(c, w.q, cur), d_head, n_head, n_tok);
+    ggml_tensor * K = ggml_reshape_3d(c, zt_linear(c, w.k, cur), d_head, n_head, n_tok);
+    ggml_tensor * V = zt_linear(c, w.v, cur);
 
     if (pos) {
         Q = zt_rope(c, Q, pos, d_head, theta);
@@ -248,7 +344,7 @@ static ggml_tensor * zt_attn_cached(ggml_context * c, ggml_cgraph * gf,
 
     ggml_tensor * kqv = ggml_mul_mat(c, Vall, kq);                    // (dh, n_tok, H)
     ggml_tensor * out = ggml_cont_2d(c, ggml_permute(c, kqv, 0, 2, 1, 3), d_model, n_tok);
-    return ggml_mul_mat(c, w.o, out);
+    return zt_linear(c, w.o, out);
 }
 
 // Cross-attention onto the text, whose K/V were projected once per segment (see
@@ -337,6 +433,34 @@ struct loader {
         a.v = get(p + "_v.weight");
         a.o = get(p + "_o.weight");
     }
+    void local_attn(zt_attn & a, const std::string & p) {
+        const std::string names[] = {p + "_q.weight", p + "_k.weight", p + "_v.weight"};
+        const int d = m->hp.d_model;
+        ggml_tensor * q = ggml_get_tensor(meta, names[0].c_str());
+        if (!zt_use_fused_decode() || !q ||
+            (q->type != GGML_TYPE_Q4_0 && q->type != GGML_TYPE_Q8_0)) {
+            attn(a, p);
+            return;
+        }
+        for (const auto & name : names) {
+            ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
+            if (!t || t->type != q->type || !ggml_is_matrix(t) ||
+                t->ne[0] != d || t->ne[1] != d) {
+                attn(a, p);
+                return;
+            }
+        }
+        a.qkv = ggml_new_tensor_2d(m->ctx_w, q->type, d, 3LL * d);
+        // The existing file and buffer loaders write into the named views;
+        // no extra copy of the matrices is retained or constructed at startup.
+        const size_t bytes = ggml_nbytes(q);
+        ggml_tensor ** views[] = {&a.q, &a.k, &a.v};
+        for (size_t i = 0; i < 3; ++i) {
+            *views[i] = ggml_view_2d(m->ctx_w, a.qkv, d, d, q->nb[1], i * bytes);
+            ggml_set_name(*views[i], names[i].c_str());
+        }
+        a.o = get(p + "_o.weight");
+    }
     void ffn(zt_ffn & f, const std::string & p) {
         f.up_w   = get(p + ".ffn_up.weight");
         f.up_b   = get(p + ".ffn_up.bias");
@@ -405,7 +529,7 @@ static bool zt_load_common(zerotts_context * m, loader & L) {
     for (int i = 0; i < hp.local_n_layers; i++) {
         const std::string p = "loc." + std::to_string(i);
         L.norm(m->loc[i].n_attn, p + ".norm_attn");
-        L.attn(m->loc[i].attn,   p + ".attn");
+        L.local_attn(m->loc[i].attn, p + ".attn");
         L.norm(m->loc[i].n_ffn,  p + ".norm_ffn");
         L.ffn (m->loc[i].ffn,    p);
     }
@@ -526,7 +650,7 @@ static bool zt_build_local_graph(zerotts_context * m, int depth, zt_local_graph 
         ggml_tensor * rows = ggml_get_rows(c, m->text_embed, g.in_ctrl_ids);  // (d, 2)
         g.logits = ggml_mul_mat(c, rows, hid);                                // (2, 1)
     } else {
-        g.logits = ggml_mul_mat(c, m->audio_head[depth - 1], hid);            // (C, 1)
+        g.logits = zt_linear(c, m->audio_head[depth - 1], hid);               // (C, 1)
     }
     ggml_set_output(g.logits);
     ggml_build_forward_expand(g.gf, g.logits);
