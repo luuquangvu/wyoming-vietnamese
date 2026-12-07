@@ -7,9 +7,10 @@ import os
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import RLock
+from threading import RLock, Thread
 from time import monotonic, time
 from typing import Protocol
 
@@ -194,6 +195,10 @@ class PersistentAudioCache:
         self.disk_max_item_bytes = max_item_bytes
         self.max_idle_seconds = max_idle_seconds
         self._lock = RLock()
+        self._touch_lock = RLock()
+        self._pending_touches: dict[Path, float] = {}
+        self._failed_touches: dict[Path, float] = {}
+        self._touch_scheduled = False
         self._puts_since_prune = 0
         self._disk_total_bytes = 0
         self._disk_entries = 0
@@ -231,24 +236,42 @@ class PersistentAudioCache:
         """Remove a stale or invalid disk cache file and update accounted metrics."""
         with suppress(OSError):
             path.unlink(missing_ok=True)
+            self._failed_touches.pop(path, None)
             self._disk_total_bytes = max(0, self._disk_total_bytes - item_size)
             self._disk_entries = max(0, self._disk_entries - 1)
 
     def get(self, key: bytes) -> bytes | None:
         """Load a memory or disk hit and refresh its idle and LRU age."""
+        if (value := self.memory_cache.get(key)) is not None:
+            if self._disk_enabled:
+                with self._touch_lock:
+                    self._pending_touches[self._path_for(key)] = time()
+                    if not self._touch_scheduled:
+                        worker = Thread(
+                            target=self._refresh_disk_ages, name="cache-age", daemon=True
+                        )
+                        try:
+                            worker.start()
+                        except RuntimeError as err:
+                            _LOGGER.warning("Could not start TTS cache age refresh: %s", err)
+                        else:
+                            self._touch_scheduled = True
+            return value
+        if not self._disk_enabled:
+            return None
         with self._lock:
+            self._flush_disk_ages()
+            # A writer may have populated RAM while we waited for the disk lock.
             if (value := self.memory_cache.get(key)) is not None:
-                if self._disk_enabled:
-                    with suppress(OSError):
-                        os.utime(self._path_for(key), None)
+                with suppress(OSError):
+                    os.utime(self._path_for(key), None)
                 return value
-            if not self._disk_enabled:
-                return None
             path = self._path_for(key)
             try:
                 stat = path.stat()
                 item_size = stat.st_size + len(path.stem) // 2
-                if self.max_idle_seconds and time() - stat.st_mtime >= self.max_idle_seconds:
+                age = max(stat.st_mtime, self._failed_touches.get(path, stat.st_mtime))
+                if self.max_idle_seconds and time() - age >= self.max_idle_seconds:
                     self._evict_file_from_disk(path, item_size)
                     return None
                 if stat.st_size + len(key) > min(self.disk_max_item_bytes, self.max_bytes):
@@ -270,11 +293,43 @@ class PersistentAudioCache:
             self.memory_cache.put(key, value, size_bytes=len(key) + len(value))
             return value
 
+    def _flush_disk_ages(self, *, retry_failed: bool = False) -> None:
+        """Apply coalesced accesses under the disk lock, without blocking RAM hits on I/O."""
+        with self._touch_lock:
+            pending, self._pending_touches = self._pending_touches, {}
+        if retry_failed:
+            for path, accessed_at in self._failed_touches.items():
+                pending.setdefault(path, accessed_at)
+        for path, accessed_at in pending.items():
+            previous_failure = self._failed_touches.pop(path, None)
+            if previous_failure is not None:
+                accessed_at = max(accessed_at, previous_failure)
+            try:
+                if path.stat().st_mtime < accessed_at:
+                    os.utime(path, (accessed_at, accessed_at))
+            except FileNotFoundError:
+                continue  # RAM and disk can evict independently.
+            except OSError as err:
+                if previous_failure is None:
+                    _LOGGER.warning("Could not refresh TTS disk cache entry %s: %s", path.name, err)
+                self._failed_touches[path] = accessed_at
+
+    def _refresh_disk_ages(self) -> None:
+        """Drain hits arriving during a flush without queuing a task for each hit."""
+        while True:
+            with self._lock:
+                self._flush_disk_ages()
+            with self._touch_lock:
+                if not self._pending_touches:
+                    self._touch_scheduled = False
+                    return
+
     def put(self, key: bytes, value: bytes, *, size_bytes: int) -> bool:
         """Persist a completed result atomically and refresh the RAM copy if allowed."""
         if size_bytes < 0:
             raise ValueError("cache item size must not be negative")
         with self._lock:
+            self._flush_disk_ages()
             memory_stored = self.memory_cache.put(key, value, size_bytes=size_bytes)
             if (
                 not self._disk_enabled
@@ -322,6 +377,7 @@ class PersistentAudioCache:
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temporary_path, path)
+                self._failed_touches.pop(path, None)
                 self._disk_total_bytes += net_byte_increase
                 self._disk_entries += net_entry_increase
                 self._puts_since_prune += 1
@@ -338,7 +394,10 @@ class PersistentAudioCache:
 
     def clear(self) -> tuple[int, int]:
         """Release the in-memory mirror while preserving restart-persistent entries."""
-        return self.memory_cache.clear()
+        with self._lock:
+            released = self.memory_cache.clear()
+            self._flush_disk_ages(retry_failed=True)
+            return released
 
     @property
     def _disk_enabled(self) -> bool:
@@ -366,6 +425,7 @@ class PersistentAudioCache:
         target_entries: int | None = None,
     ) -> None:
         """Remove expired and least-recently-used disk entries within configured limits."""
+        self._flush_disk_ages()
         effective_max_bytes = self.max_bytes if target_bytes is None else target_bytes
         effective_max_entries = self.max_entries if target_entries is None else target_entries
         try:
@@ -383,20 +443,35 @@ class PersistentAudioCache:
         for path in files:
             try:
                 stat = path.stat()
-                if self.max_idle_seconds and current_time - stat.st_mtime >= self.max_idle_seconds:
-                    path.unlink(missing_ok=True)
-                    continue
             except OSError:
                 continue
             item_size = stat.st_size + len(path.stem) // 2
             live.append((stat.st_mtime, path, item_size))
             total_bytes += item_size
 
-        live.sort(key=lambda item: item[0])
-        while live and (len(live) > effective_max_entries or total_bytes > effective_max_bytes):
-            _, oldest_path, size_bytes = live.pop(0)
+        heapify(live)
+        while live:
+            mtime, oldest_path, size_bytes = live[0]
+            expired = self.max_idle_seconds and current_time - mtime >= self.max_idle_seconds
+            within_limits = (
+                len(live) <= effective_max_entries and total_bytes <= effective_max_bytes
+            )
+            if not expired and within_limits:
+                break
+            heappop(live)
+            # Commit the eviction decision against hits recorded up to this point.
+            # No filesystem operation runs under the RAM-hit lock.
+            with self._touch_lock:
+                latest = max(
+                    self._pending_touches.get(oldest_path, mtime),
+                    self._failed_touches.get(oldest_path, mtime),
+                )
+            if latest > mtime:
+                heappush(live, (latest, oldest_path, size_bytes))
+                continue
             try:
                 oldest_path.unlink(missing_ok=True)
+                self._failed_touches.pop(oldest_path, None)
                 total_bytes -= size_bytes
             except OSError as err:
                 _LOGGER.warning(

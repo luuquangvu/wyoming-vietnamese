@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, Thread
+from time import time
 
 import pytest
 
@@ -313,8 +316,11 @@ def test_persistent_cache_suppresses_atomic_replace_failure(
     assert not list(tmp_path.iterdir())
 
 
-def test_persistent_cache_memory_hit_refreshes_disk_age(tmp_path: Path) -> None:
-    """A RAM hit also refreshes the persistent entry's idle expiration age."""
+@pytest.mark.parametrize("file_mtime", [1, 3])
+def test_persistent_cache_memory_hit_refreshes_disk_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_mtime: int
+) -> None:
+    """A RAM hit refreshes older disk entries and preserves a newer file's age."""
     directory = tmp_path / "audio"
     cache = PersistentAudioCache(
         directory,
@@ -331,9 +337,146 @@ def test_persistent_cache_memory_hit_refreshes_disk_age(tmp_path: Path) -> None:
     )
     assert cache.put(b"key", b"value", size_bytes=8)
     entry = directory / f"{b'key'.hex()}.pcm"
-    os.utime(entry, (1, 1))
+    os.utime(entry, (file_mtime, file_mtime))
+    monkeypatch.setattr(cache_module, "time", lambda: 2.0)
+    refreshed = Event()
+    original_utime = os.utime
+
+    def record_refresh(path: Path, times: tuple[float, float]) -> None:
+        original_utime(path, times)
+        refreshed.set()
+
+    monkeypatch.setattr(os, "utime", record_refresh)
     assert cache.get(b"key") == b"value"
-    assert entry.stat().st_mtime > 1
+    if file_mtime < 2:
+        assert refreshed.wait(2)
+        assert entry.stat().st_mtime == 2
+    cache.clear()  # Shutdown persists recent RAM accesses before discarding the mirror.
+    assert entry.stat().st_mtime == max(file_mtime, 2)
+
+
+def test_ram_hit_retries_failed_age_worker_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later RAM hit starts the worker and persists the earlier hit's pending age."""
+    memory = BoundedLruCache[bytes, bytes](
+        max_entries=2, max_bytes=100, max_item_bytes=100, max_idle_seconds=60
+    )
+    cache = PersistentAudioCache(
+        tmp_path, memory, max_entries=2, max_bytes=100, max_item_bytes=100, max_idle_seconds=60
+    )
+    assert cache.put(b"a", b"12", size_bytes=3)
+    assert cache.put(b"b", b"34", size_bytes=3)
+    entry = tmp_path / f"{b'a'.hex()}.pcm"
+    os.utime(entry, (1, 1))
+    monkeypatch.setattr(cache_module, "time", lambda: 2.0)
+
+    def fail_start(_worker: Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Thread, "start", fail_start)
+        assert cache.get(b"a") == b"12"
+
+    refreshed = Event()
+    original_utime = os.utime
+
+    def record_refresh(path: Path, times: tuple[float, float]) -> None:
+        original_utime(path, times)
+        if path == entry:
+            refreshed.set()
+
+    monkeypatch.setattr(os, "utime", record_refresh)
+    assert cache.get(b"b") == b"34"
+    assert refreshed.wait(2)
+    assert entry.stat().st_mtime == 2
+
+
+def test_ram_hit_completes_while_disk_write_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliver identical PCM during fsync and retain its recent disk age during eviction."""
+    memory = BoundedLruCache[bytes, bytes](
+        max_entries=3, max_bytes=100, max_item_bytes=100, max_idle_seconds=60
+    )
+    cache = PersistentAudioCache(
+        tmp_path, memory, max_entries=3, max_bytes=100, max_item_bytes=100, max_idle_seconds=60
+    )
+    assert cache.put(b"a", b"12", size_bytes=3)
+    assert cache.put(b"b", b"34", size_bytes=3)
+    older = time() - 10
+    os.utime(tmp_path / f"{b'b'.hex()}.pcm", (older, older))
+    syncing, resume = Event(), Event()
+
+    def blocked_fsync(_fd: int) -> None:
+        syncing.set()
+        if not resume.wait(5):
+            raise TimeoutError("writer was not released")
+
+    monkeypatch.setattr(os, "fsync", blocked_fsync)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(cache.put, b"c", b"56", size_bytes=3)
+        try:
+            assert syncing.wait(2)
+            assert pool.submit(cache.get, b"a").result(timeout=2) == b"12"
+        finally:
+            resume.set()
+        assert writer.result()
+    assert cache.put(b"d", b"78", size_bytes=3)
+    cache.clear()
+    assert cache.get(b"a") == b"12"
+    assert cache.get(b"b") is None
+
+
+@pytest.mark.parametrize("hit_during_scan", [True, False])
+def test_pruning_uses_ram_hit_age_before_it_reaches_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hit_during_scan: bool
+) -> None:
+    """Honor an access made during the scan or not persisted due to a transient error."""
+    memory = BoundedLruCache[bytes, bytes](
+        max_entries=3, max_bytes=100, max_item_bytes=100, max_idle_seconds=60
+    )
+    cache = PersistentAudioCache(
+        tmp_path, memory, max_entries=2, max_bytes=100, max_item_bytes=100, max_idle_seconds=60
+    )
+    assert cache.put(b"a", b"12", size_bytes=3)
+    assert cache.put(b"b", b"34", size_bytes=3)
+    path = tmp_path / f"{b'a'.hex()}.pcm"
+    os.utime(path, (1, 1))
+    older = time() - 10
+    os.utime(tmp_path / f"{b'b'.hex()}.pcm", (older, older))
+    accessed = False
+    original_stat = Path.stat
+
+    def stat_with_hit(candidate: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal accessed
+        stat = original_stat(candidate, follow_symlinks=follow_symlinks)
+        if candidate == path and not accessed:
+            accessed = True
+            assert cache.get(b"a") == b"12"
+        return stat
+
+    failed_refreshes = 0
+
+    def fail_refresh(_path: Path, _times: tuple[float, float]) -> None:
+        nonlocal failed_refreshes
+        failed_refreshes += 1
+        raise PermissionError("temporarily read-only")
+
+    with monkeypatch.context() as patch:
+        if hit_during_scan:
+            patch.setattr(Path, "stat", stat_with_hit)
+        else:
+            patch.setattr(os, "utime", fail_refresh)
+            assert cache.get(b"a") == b"12"
+        assert cache.put(b"c", b"56", size_bytes=3)
+        if not hit_during_scan:
+            # The put and its prunes must not replay the same failed RAM hit.
+            assert failed_refreshes == 1
+    cache.clear()
+    assert path.stat().st_mtime > 1
+    assert cache.get(b"a") == b"12"
+    assert cache.get(b"b") is None
 
 
 def test_persistent_audio_cache_expires_and_can_disable_disk(tmp_path: Path) -> None:

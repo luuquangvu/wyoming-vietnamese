@@ -700,12 +700,17 @@ async def _shutdown_server(
                 "Releasing models while %d client handler(s) are still active",
                 connection_limiter.active,
             )
-    tts_entries, tts_bytes = tts_result_cache.clear()
-    _LOGGER.debug(
-        "Cleared TTS RAM cache: entries=%d bytes=%d; persistent disk entries retained",
-        tts_entries,
-        tts_bytes,
-    )
+
+    def clear_cache() -> None:
+        """Flush pending disk ages and release the RAM mirror off the event loop."""
+        tts_entries, tts_bytes = tts_result_cache.clear()
+        _LOGGER.debug(
+            "Cleared TTS RAM cache: entries=%d bytes=%d; persistent disk entries retained",
+            tts_entries,
+            tts_bytes,
+        )
+
+    await _run_cleanup_bounded("TTS cache", clear_cache, Timeout.SHUTDOWN_DRAIN)
     executor_stopped = await _run_cleanup_bounded(
         "inference executor",
         inference_executor.shutdown,
