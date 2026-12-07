@@ -691,6 +691,146 @@ def _next_pcm_chunk(
     return True, audio_bytes, engine_seconds, perf_counter() - pcm_started
 
 
+_OutputWaitTask = asyncio.Future[bool] | asyncio.Task[Literal[True]]
+
+
+@dataclass(slots=True)
+class _OutputSlotWaiter:
+    """Tasks tracking one attempt to acquire capacity in the output queue."""
+
+    acquire: _OutputWaitTask
+    abort: _OutputWaitTask
+    pending: set[_OutputWaitTask]
+    pause_progress: asyncio.Event | None
+    progress: asyncio.Task[Literal[True]] | None = None
+    pause: asyncio.Task[Literal[True]] | None = None
+
+
+def _follow_progress(
+    pause_progress: asyncio.Event,
+    progress_task: asyncio.Task[Literal[True]] | None,
+    pending_tasks: set[_OutputWaitTask],
+) -> asyncio.Task[Literal[True]]:
+    """Clear the write signal and return a fresh waiter for the next write."""
+    pause_progress.clear()
+    if progress_task is not None:
+        progress_task.cancel()
+        pending_tasks.discard(progress_task)
+    renewed = asyncio.ensure_future(pause_progress.wait())
+    pending_tasks.add(renewed)
+    return renewed
+
+
+async def _wait_for_pause_completion(
+    waiter: _OutputSlotWaiter,
+    pause_done: asyncio.Event,
+    timeout: float,
+) -> bool | None:
+    """Wait out a leading pause, returning the slot result or None to continue."""
+    while True:
+        done, _ = await asyncio.wait(
+            waiter.pending,
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if waiter.acquire in done:
+            return True
+        if waiter.abort in done:
+            return False
+        if waiter.pause is not None and waiter.pause in done:
+            return None
+        if (
+            waiter.progress is not None
+            and waiter.pause_progress is not None
+            and waiter.progress in done
+        ):
+            if pause_done.is_set():
+                return None
+            # The pause spans several writes that are still advancing. Give the
+            # whole pause another full budget before treating queue pressure as
+            # a stalled client.
+            waiter.progress = _follow_progress(
+                waiter.pause_progress,
+                waiter.progress,
+                waiter.pending,
+            )
+            continue
+        if not done:
+            # The pause stopped making progress; start the normal slot timeout
+            # now so a stalled pause cannot pin the inference lock.
+            return None
+
+
+async def _wait_for_output_capacity(
+    waiter: _OutputSlotWaiter,
+    pause_done: asyncio.Event,
+    timeout: float,
+) -> bool:
+    """Wait for a slot, renewing the timeout while output writes keep progressing."""
+    slot_tasks: set[_OutputWaitTask] = {waiter.acquire, waiter.abort}
+    if waiter.pause is not None and not pause_done.is_set():
+        slot_tasks.add(waiter.pause)
+    if waiter.progress is not None:
+        # Post-pause writes still count as progress.
+        slot_tasks.add(waiter.progress)
+    while True:
+        done, _ = await asyncio.wait(
+            slot_tasks,
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if waiter.acquire in done:
+            return True
+        if waiter.abort in done:
+            return False
+        if waiter.pause is not None and waiter.pause in done:
+            # The pause completed during the slot wait; give the slot a fresh
+            # timeout before deciding it has remained full.
+            slot_tasks.discard(waiter.pause)
+            continue
+        if waiter.progress is not None and waiter.progress in done:
+            slot_tasks.discard(waiter.progress)
+            if pause_done.is_set():
+                if waiter.pause is not None:
+                    slot_tasks.discard(waiter.pause)
+                if waiter.pause_progress is not None:
+                    # First post-pause PCM write: renew the slot budget.
+                    waiter.progress = _follow_progress(
+                        waiter.pause_progress,
+                        waiter.progress,
+                        waiter.pending,
+                    )
+                    slot_tasks.add(waiter.progress)
+                continue
+            if waiter.pause_progress is not None:
+                # Progress resumed after the pause budget expired; extend it
+                # instead of failing before the pause can complete.
+                waiter.progress = _follow_progress(
+                    waiter.pause_progress,
+                    waiter.progress,
+                    waiter.pending,
+                )
+                slot_tasks.add(waiter.progress)
+                continue
+        if pause_done.is_set() and waiter.pause is not None and waiter.pause in slot_tasks:
+            # Pause completion raced with the timeout; renew the slot budget.
+            slot_tasks.discard(waiter.pause)
+            continue
+        if waiter.pause_progress is not None and waiter.pause_progress.is_set():
+            # The signal can arrive after wait() timed out but before the pending
+            # task is scheduled; renew instead of failing.
+            if waiter.progress is not None:
+                slot_tasks.discard(waiter.progress)
+            waiter.progress = _follow_progress(
+                waiter.pause_progress,
+                waiter.progress,
+                waiter.pending,
+            )
+            slot_tasks.add(waiter.progress)
+            continue
+        raise _OutputBackpressureError("TTS output queue remained full past the write timeout")
+
+
 async def _acquire_output_slot(
     output_slots: asyncio.Semaphore,
     abort: asyncio.Event,
@@ -706,115 +846,25 @@ async def _acquire_output_slot(
         return True
     acquire_task = asyncio.ensure_future(output_slots.acquire())
     abort_task = asyncio.ensure_future(abort.wait())
-    pending_tasks: set[asyncio.Future[bool] | asyncio.Task[Literal[True]]] = {
-        acquire_task,
-        abort_task,
-    }
-    progress_task: asyncio.Task[Literal[True]] | None = None
-    pause_task: asyncio.Task[Literal[True]] | None = None
+    pending_tasks: set[_OutputWaitTask] = {acquire_task, abort_task}
+    waiter = _OutputSlotWaiter(
+        acquire=acquire_task,
+        abort=abort_task,
+        pending=pending_tasks,
+        pause_progress=pause_progress,
+    )
     try:
         if pause_progress is not None:
             # Watch writes during and after the pause.
-            progress_task = asyncio.ensure_future(pause_progress.wait())
-            pending_tasks.add(progress_task)
+            waiter.progress = asyncio.ensure_future(pause_progress.wait())
+            pending_tasks.add(waiter.progress)
         if not pause_done.is_set():
-            pause_task = asyncio.ensure_future(pause_done.wait())
-            pending_tasks.add(pause_task)
-            while True:
-                done, _ = await asyncio.wait(
-                    pending_tasks,
-                    timeout=timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if acquire_task in done:
-                    return True
-                if abort_task in done:
-                    return False
-                if pause_task in done:
-                    break
-                if (
-                    progress_task is not None
-                    and pause_progress is not None
-                    and progress_task in done
-                ):
-                    if pause_done.is_set():
-                        break
-                    # The pause spans several writes that are still advancing.
-                    # Give the whole pause another full budget before treating
-                    # queue pressure as a stalled client.
-                    pause_progress.clear()
-                    pending_tasks.discard(progress_task)
-                    progress_task = asyncio.ensure_future(pause_progress.wait())
-                    pending_tasks.add(progress_task)
-                    continue
-                if not done:
-                    # The pause stopped making progress; start the normal slot
-                    # timeout now so a stalled pause cannot pin the inference lock.
-                    break
-        slot_tasks: set[asyncio.Future[bool] | asyncio.Task[Literal[True]]] = {
-            acquire_task,
-            abort_task,
-        }
-        if pause_task is not None and not pause_done.is_set():
-            slot_tasks.add(pause_task)
-        if progress_task is not None:
-            # Post-pause writes still count as progress.
-            slot_tasks.add(progress_task)
-        while True:
-            done, _ = await asyncio.wait(
-                slot_tasks,
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if acquire_task in done:
-                return True
-            if abort_task in done:
-                return False
-            if pause_task is not None and pause_task in done:
-                # The pause completed during the slot wait; give the slot a
-                # fresh timeout before deciding it has remained full.
-                slot_tasks.discard(pause_task)
-                continue
-            if progress_task is not None and progress_task in done:
-                slot_tasks.discard(progress_task)
-                if pause_done.is_set():
-                    if pause_task is not None:
-                        slot_tasks.discard(pause_task)
-                    if pause_progress is not None:
-                        # First post-pause PCM write: renew the slot budget.
-                        pause_progress.clear()
-                        pending_tasks.discard(progress_task)
-                        progress_task = asyncio.ensure_future(pause_progress.wait())
-                        pending_tasks.add(progress_task)
-                        slot_tasks.add(progress_task)
-                    continue
-                if pause_progress is not None:
-                    # Progress resumed after the pause budget expired; extend it
-                    # instead of failing before the pause can complete.
-                    pause_progress.clear()
-                    pending_tasks.discard(progress_task)
-                    progress_task = asyncio.ensure_future(pause_progress.wait())
-                    pending_tasks.add(progress_task)
-                    slot_tasks.add(progress_task)
-                    continue
-            if pause_done.is_set() and pause_task is not None and pause_task in slot_tasks:
-                # Pause completion raced with the timeout; renew the slot budget.
-                slot_tasks.discard(pause_task)
-                continue
-            if pause_progress is not None and pause_progress.is_set():
-                # The signal can arrive after wait() timed out but before the
-                # pending task is scheduled; renew instead of failing.
-                pause_progress.clear()
-                if progress_task is not None:
-                    # The old waiter may still be pending on the cleared event.
-                    progress_task.cancel()
-                    slot_tasks.discard(progress_task)
-                    pending_tasks.discard(progress_task)
-                progress_task = asyncio.ensure_future(pause_progress.wait())
-                pending_tasks.add(progress_task)
-                slot_tasks.add(progress_task)
-                continue
-            raise _OutputBackpressureError("TTS output queue remained full past the write timeout")
+            waiter.pause = asyncio.ensure_future(pause_done.wait())
+            pending_tasks.add(waiter.pause)
+            acquired = await _wait_for_pause_completion(waiter, pause_done, timeout)
+            if acquired is not None:
+                return acquired
+        return await _wait_for_output_capacity(waiter, pause_done, timeout)
     finally:
         for task in pending_tasks:
             if not task.done():
@@ -928,10 +978,8 @@ def _decade_quote_continues_text(text: str, index: int, context: str = "") -> bo
     pos = index - 1
     while pos >= 0 and text[pos].isspace():
         pos -= 1
-    if pos >= 0:
-        base = _adjacent_base_char(text, pos, -1)
-        if base:
-            return base.isalnum()
+    if pos >= 0 and (base := _adjacent_base_char(text, pos, -1)):
+        return base.isalnum()
         # The window starts inside a decomposed word, so the base character
         # immediately before it lives in the retained context.
     pos = len(context) - 1
@@ -939,9 +987,7 @@ def _decade_quote_continues_text(text: str, index: int, context: str = "") -> bo
         if context[pos] in _LINE_BREAK_CHARS:
             return False
         pos -= 1
-    if pos < 0:
-        return False
-    return _adjacent_base_char(context, pos, -1).isalnum()
+    return False if pos < 0 else _adjacent_base_char(context, pos, -1).isalnum()
 
 
 def _quote_run_end(text: str, index: int) -> int:
@@ -1119,11 +1165,14 @@ def _measurement_quote_stays_open(text: str, index: int) -> bool:
     if not before.isdigit():
         return False
     quote = text[index]
-    boundary: int | None = None
-    for match in _SENTENCE_DELIM_RE.finditer(text, index + 1):
-        if not _is_intra_token_separator(text, match):
-            boundary = match.start()
-            break
+    boundary: int | None = next(
+        (
+            match.start()
+            for match in _SENTENCE_DELIM_RE.finditer(text, index + 1)
+            if not _is_intra_token_separator(text, match)
+        ),
+        None,
+    )
     end = len(text) if boundary is None else boundary
     pos = index + 1
     while pos < end:
@@ -3089,9 +3138,7 @@ def _zerotts_model_label(model_name: str | None) -> str:
     normalized = model_name.lower()
     if "q4" in normalized or "hybrid" in normalized:
         return "Q4-Hybrid"
-    if "q8" in normalized:
-        return "Q8_0"
-    return Path(model_name).name
+    return "Q8_0" if "q8" in normalized else Path(model_name).name
 
 
 def get_tts_info(
