@@ -76,7 +76,7 @@ ZIPFORMER_MODEL = SttModelSpec(
 # Verified against the repository at the pinned commit on 2026-09-17.
 GIPFORMER_MODEL = SttModelSpec(
     repo="g-group-ai-lab/gipformer1.5-68M-rnnt",
-    revision="dd9227dcd8705c13f33bdbe59728d546ab94480f",
+    revision="c9afce3d7b1920daf60b32685e7aa3dca2c6fe52",
     graphs=(
         SttArtifact(
             "encoder.int8.onnx",

@@ -389,8 +389,13 @@ Dự án được xây dựng và hoàn thiện dựa trên các công trình m�
 - [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx): Thư viện suy luận offline tối ưu cao cho cả STT và TTS.
 - [Wyoming Protocol](https://github.com/OHF-Voice/wyoming): Chuẩn giao thức mở cho trợ lý giọng nói trong hệ sinh thái Home Assistant.
 
+> [!NOTE]
+> Các dự án, thư viện và mô hình nêu trên có thể được phát hành dưới các giấy phép khác nhau. Bản quyền và điều kiện giấy phép của từng thành phần vẫn thuộc về các tác giả tương ứng; các phần trong dự án này có sử dụng, phân phối lại hoặc dựa trên các thành phần đó sẽ tuân theo giấy phép của dự án/thành phần tương ứng. Vui lòng tham khảo giấy phép gốc trong kho mã nguồn của từng dự án để biết chi tiết.
+
 ---
 
 ## Giấy phép
 
-Dự án được phát hành dưới giấy phép mã nguồn mở **MIT License**. Xem chi tiết tại tệp [LICENSE](LICENSE).
+Phần mã nguồn gốc của dự án được phát hành dưới giấy phép mã nguồn mở **MIT License**. Xem chi tiết tại tệp [LICENSE](LICENSE).
+
+Giấy phép MIT này không thay thế giấy phép của các thư viện, mô hình hoặc tài nguyên bên thứ ba được sử dụng trong dự án; các thành phần đó vẫn tuân theo giấy phép riêng của chúng.
