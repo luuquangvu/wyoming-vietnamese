@@ -116,14 +116,16 @@ struct zt_local_graph {
 
 struct zt_pack_workspace {
     std::mutex mu;
-    std::condition_variable cv;
+    std::condition_variable pack_cv;
+    std::condition_variable exit_cv;
     std::vector<int8_t> yqs;
     std::vector<float> yd;
     int phase = 0;
     int arrived = 0;
     int pack_done = 0;
-    int finished = 0;
-    bool ready = false;
+    int exit_done = 0;
+    int exit_generation = 0;
+    bool pack_ready = false;
 };
 
 struct zerotts_context {
@@ -521,17 +523,22 @@ static void zt_quantized_matmul(ggml_tensor * dst, int ith, int nth, void * user
     int8_t * yqs = nullptr;
     const float * yd = nullptr;
     int phase = 0;
+    int exit_gen = 0;
     if (nth > 1) {
+        // ggml runs custom ops on all OpenMP team threads with nth == team size.
+        // Both barriers below also make workspace reuse safe without relying on
+        // the caller's barrier between consecutive graph nodes.
         std::unique_lock<std::mutex> lock(ws->mu);
         if (ws->arrived == 0) {
             ws->phase++;
-            ws->ready = false;
+            ws->pack_ready = false;
             ws->pack_done = 0;
-            ws->finished = 0;
+            ws->exit_done = 0;
             ws->yqs.resize(n_blocks * 32);
             ws->yd.resize(n_blocks);
         }
         phase = ws->phase;
+        exit_gen = ws->exit_generation;
         ws->arrived++;
         lock.unlock();
 
@@ -540,11 +547,11 @@ static void zt_quantized_matmul(ggml_tensor * dst, int ith, int nth, void * user
         lock.lock();
         ws->pack_done++;
         if (ws->pack_done == nth) {
-            ws->ready = true;
-            ws->cv.notify_all();
+            ws->pack_ready = true;
+            ws->pack_cv.notify_all();
         } else {
-            ws->cv.wait(lock, [&] {
-                return ws->ready && ws->phase == phase;
+            ws->pack_cv.wait(lock, [&] {
+                return ws->pack_ready && ws->phase == phase;
             });
         }
         yqs = ws->yqs.data();
@@ -564,13 +571,19 @@ static void zt_quantized_matmul(ggml_tensor * dst, int ith, int nth, void * user
                       dst->ne[0], bias, row_start, row_end, yqs, yd);
 
     if (nth > 1) {
-        std::lock_guard<std::mutex> lock(ws->mu);
-        ws->finished++;
-        if (ws->finished == nth) {
+        std::unique_lock<std::mutex> lock(ws->mu);
+        ws->exit_done++;
+        if (ws->exit_done == nth) {
             ws->arrived = 0;
             ws->pack_done = 0;
-            ws->finished = 0;
-            ws->ready = false;
+            ws->exit_done = 0;
+            ws->pack_ready = false;
+            ws->exit_generation++;
+            ws->exit_cv.notify_all();
+        } else {
+            ws->exit_cv.wait(lock, [&] {
+                return ws->exit_generation != exit_gen;
+            });
         }
     }
 }
