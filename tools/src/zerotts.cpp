@@ -26,9 +26,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -112,6 +114,20 @@ struct zt_local_graph {
 
 } // namespace
 
+struct zt_pack_workspace {
+    std::mutex mu;
+    std::condition_variable pack_cv;
+    std::condition_variable exit_cv;
+    std::vector<int8_t> yqs;
+    std::vector<float> yd;
+    int phase = 0;
+    int arrived = 0;
+    int pack_done = 0;
+    int exit_done = 0;
+    int exit_generation = 0;
+    bool pack_ready = false;
+};
+
 struct zerotts_context {
     zerotts_hparams hp{};
 
@@ -122,6 +138,7 @@ struct zerotts_context {
     ggml_context *         ctx_kv   = nullptr;
     ggml_backend_buffer_t  buf_kv   = nullptr;
     ggml_gallocr_t         alloc    = nullptr;
+    zt_pack_workspace      pack_ws;
     std::vector<std::unique_ptr<zt_local_graph>> local_graphs;
     int                    n_threads = 4;
     int                    max_codebooks = 0;
@@ -171,6 +188,407 @@ static ggml_tensor * zt_layer_norm(ggml_context * c, ggml_tensor * x,
 
 static constexpr size_t ZT_INPUT_ROW_BYTES = 4352;  // 4096 columns in Q8_0
 
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__SSSE3__) && \
+    (!defined(__AVX__) || (defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)))
+// Fast single-row (Q4_0) and multi-token (Q8_0) matmuls for x86 CPUs that use
+// the 128-bit SSSE3 path or the AVX2/FMA/F16C path in ggml. The integer dot
+// lanes and float accumulation order match those reference paths so audio
+// output stays bit-identical. Wider variants without this guard keep ggml's
+// native kernels unchanged.
+#define ZT_X86_FAST_KERNELS 1
+#include <immintrin.h>
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#define ZT_AVX2_KERNELS 1
+#else
+#define ZT_SSSE3_KERNELS 1
+#endif
+
+struct zt_q8_block { uint16_t d; int8_t qs[32]; };
+struct zt_block_q4_0 { uint16_t d; uint8_t qs[16]; };
+static_assert(sizeof(zt_q8_block) == 34, "q8_0 block layout");
+static_assert(sizeof(zt_block_q4_0) == 18, "q4_0 block layout");
+
+static inline float zt_fp32_from_bits(uint32_t v) {
+    float f;
+    memcpy(&f, &v, sizeof(f));
+    return f;
+}
+
+static inline uint32_t zt_fp32_to_bits(float f) {
+    uint32_t v;
+    memcpy(&v, &f, sizeof(v));
+    return v;
+}
+
+#if !defined(ZT_AVX2_KERNELS)
+static inline float zt_f16_to_f32_software(uint16_t h) {
+    // Same IEEE conversion as ggml's fp16 lookup table, without linking its
+    // internal table symbol.
+    const uint32_t w = (uint32_t) h << 16;
+    const uint32_t sign = w & UINT32_C(0x80000000);
+    const uint32_t two_w = w + w;
+    const uint32_t exp_offset = UINT32_C(0xE0) << 23;
+    const float exp_scale = 0x1.0p-112f;
+    const float normalized_value =
+        zt_fp32_from_bits((two_w >> 4) + exp_offset) * exp_scale;
+    const uint32_t magic_mask = UINT32_C(126) << 23;
+    const float denormalized_value =
+        zt_fp32_from_bits((two_w >> 17) | magic_mask) - 0.5f;
+    const uint32_t denormalized_cutoff = UINT32_C(1) << 27;
+    const uint32_t result = sign |
+        (two_w < denormalized_cutoff ? zt_fp32_to_bits(denormalized_value)
+                                     : zt_fp32_to_bits(normalized_value));
+    return zt_fp32_from_bits(result);
+}
+
+struct zt_f16_table {
+    float values[1 << 16];
+    zt_f16_table() {
+        for (uint32_t i = 0; i < (1u << 16); ++i) {
+            values[i] = zt_f16_to_f32_software((uint16_t) i);
+        }
+    }
+};
+
+static const zt_f16_table zt_f16_lookup;
+#endif
+
+static inline float zt_f16_to_f32(uint16_t h) {
+#if defined(ZT_AVX2_KERNELS)
+    return _cvtsh_ss(h);
+#else
+    return zt_f16_lookup.values[h];
+#endif
+}
+
+#if defined(ZT_AVX2_KERNELS)
+
+static inline __m256 zt_mul_sum_i8_pairs_float(const __m256i x, const __m256i y) {
+    const __m256i ax = _mm256_sign_epi8(x, x);
+    const __m256i sy = _mm256_sign_epi8(y, x);
+    const __m256i dot = _mm256_maddubs_epi16(ax, sy);
+    const __m256i ones = _mm256_set1_epi16(1);
+    return _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, dot));
+}
+
+static inline float zt_hsum_float_8(const __m256 x) {
+    __m128 res = _mm256_extractf128_ps(x, 1);
+    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
+    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    return _mm_cvtss_f32(res);
+}
+
+struct zt_yblock_info {
+    __m256i y;
+    __m256i corr;
+    float d;
+};
+
+static inline void zt_prepare_yblock_info(const uint8_t * input, int nb,
+                                          zt_yblock_info * infos) {
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const uint8_t * ptr = input;
+    for (int ib = 0; ib < nb; ++ib) {
+        const auto * yb = (const zt_q8_block *) ptr;
+        infos[ib].d = zt_f16_to_f32(yb->d);
+        infos[ib].y = _mm256_loadu_si256((const __m256i *) yb->qs);
+        const __m256i s = _mm256_madd_epi16(
+            ones16, _mm256_maddubs_epi16(ones8, infos[ib].y));
+        infos[ib].corr = _mm256_slli_epi32(s, 3);
+        ptr += sizeof(zt_q8_block);
+    }
+}
+
+// Q4_0 unsigned nibbles times Q8_0 weights, minus 8*sum(weights) per int32 lane.
+static inline float zt_dot_q4_0_q8_0_kernel(const uint8_t * xrow, int nb,
+                                            const zt_yblock_info * infos) {
+    const __m128i mask128 = _mm_set1_epi8(0xF);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const auto * xb = (const zt_block_q4_0 *) xrow + ib;
+        const __m128i tmp = _mm_loadu_si128((const __m128i *) xb->qs);
+        const __m128i lo = _mm_and_si128(mask128, tmp);
+        const __m128i hi = _mm_and_si128(mask128, _mm_srli_epi16(tmp, 4));
+        const __m256i nibbles = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(lo), hi, 1);
+        __m256i dot = _mm256_madd_epi16(
+            ones16, _mm256_maddubs_epi16(nibbles, infos[ib].y));
+        dot = _mm256_sub_epi32(dot, infos[ib].corr);
+        const __m256 q = _mm256_cvtepi32_ps(dot);
+        const __m256 d = _mm256_set1_ps(zt_f16_to_f32(xb->d) * infos[ib].d);
+        acc = _mm256_fmadd_ps(d, q, acc);
+    }
+    return zt_hsum_float_8(acc);
+}
+
+static inline void zt_q8_matmul_rows(const uint8_t * rows, int64_t row_stride,
+                                     int nb, int n_tok, float * out,
+                                     int64_t out_stride, const float * bias,
+                                     int64_t row_start, int64_t row_end,
+                                     const int8_t * yqs, const float * yd) {
+    alignas(32) static thread_local float accs[512][8];
+    static thread_local float sums[512];
+    for (int64_t row = row_start; row < row_end; ++row) {
+        for (int t = 0; t < n_tok; ++t) {
+            _mm256_store_ps(accs[t], _mm256_setzero_ps());
+        }
+        const uint8_t * wrow = rows + row_stride * row;
+        for (int ib = 0; ib < nb; ++ib) {
+            const auto * wb = (const zt_q8_block *) (wrow + (size_t) ib * sizeof(zt_q8_block));
+            const __m256i qx = _mm256_loadu_si256((const __m256i *) wb->qs);
+            const float dx = zt_f16_to_f32(wb->d);
+            const int8_t * yptr = yqs + (size_t) ib * n_tok * 32;
+            const float * dptr = yd + (size_t) ib * n_tok;
+            for (int t = 0; t < n_tok; ++t) {
+                const __m256i qy = _mm256_loadu_si256(
+                    (const __m256i *) (yptr + (size_t) t * 32));
+                const __m256 q = zt_mul_sum_i8_pairs_float(qx, qy);
+                const __m256 d = _mm256_set1_ps(dx * dptr[t]);
+                __m256 acc = _mm256_load_ps(accs[t]);
+                acc = _mm256_fmadd_ps(d, q, acc);
+                _mm256_store_ps(accs[t], acc);
+            }
+        }
+        for (int t = 0; t < n_tok; ++t) {
+            sums[t] = zt_hsum_float_8(_mm256_load_ps(accs[t]));
+        }
+        const float b = bias ? bias[row] : 0.0f;
+        for (int t = 0; t < n_tok; ++t) {
+            out[(size_t) t * out_stride + row] = bias ? sums[t] + b : sums[t];
+        }
+    }
+}
+
+#else
+
+static inline __m128i zt_mul_sum_i8_pairs(const __m128i x, const __m128i y) {
+    const __m128i ax = _mm_sign_epi8(x, x);
+    const __m128i sy = _mm_sign_epi8(y, x);
+    const __m128i dot = _mm_maddubs_epi16(ax, sy);
+    const __m128i ones = _mm_set1_epi16(1);
+    return _mm_madd_epi16(ones, dot);
+}
+
+static inline int zt_dot_q8_0_q8_0_32(const int8_t * x, const int8_t * y) {
+    __m128i s0 = zt_mul_sum_i8_pairs(
+        _mm_loadu_si128((const __m128i *) x),
+        _mm_loadu_si128((const __m128i *) y));
+    __m128i s1 = zt_mul_sum_i8_pairs(
+        _mm_loadu_si128((const __m128i *) (x + 16)),
+        _mm_loadu_si128((const __m128i *) (y + 16)));
+    __m128i v = _mm_add_epi32(s0, s1);
+    v = _mm_add_epi32(v, _mm_srli_si128(v, 8));
+    v = _mm_add_epi32(v, _mm_srli_si128(v, 4));
+    return _mm_cvtsi128_si32(v);
+}
+
+static inline float zt_hsum_float_4x4(const __m128 a, const __m128 b,
+                                      const __m128 c, const __m128 d) {
+    __m128 res_0 = _mm_hadd_ps(a, b);
+    __m128 res_1 = _mm_hadd_ps(c, d);
+    __m128 res = _mm_hadd_ps(res_0, res_1);
+    res = _mm_hadd_ps(res, res);
+    res = _mm_hadd_ps(res, res);
+    return _mm_cvtss_f32(res);
+}
+
+struct zt_yblock_info {
+    __m128i y0;
+    __m128i y1;
+    __m128i corr0;
+    __m128i corr1;
+    float d;
+};
+
+static inline void zt_prepare_yblock_info(const uint8_t * input, int nb,
+                                          zt_yblock_info * infos) {
+    const __m128i ones8 = _mm_set1_epi8(1);
+    const __m128i ones16 = _mm_set1_epi16(1);
+    const uint8_t * ptr = input;
+    for (int ib = 0; ib < nb; ++ib) {
+        const auto * yb = (const zt_q8_block *) ptr;
+        infos[ib].d = zt_f16_to_f32(yb->d);
+        infos[ib].y0 = _mm_loadu_si128((const __m128i *) yb->qs);
+        infos[ib].y1 = _mm_loadu_si128((const __m128i *) (yb->qs + 16));
+        const __m128i s0 = _mm_madd_epi16(_mm_maddubs_epi16(ones8, infos[ib].y0), ones16);
+        const __m128i s1 = _mm_madd_epi16(_mm_maddubs_epi16(ones8, infos[ib].y1), ones16);
+        infos[ib].corr0 = _mm_slli_epi32(s0, 3);
+        infos[ib].corr1 = _mm_slli_epi32(s1, 3);
+        ptr += sizeof(zt_q8_block);
+    }
+}
+
+static inline float zt_dot_q4_0_q8_0_kernel(const uint8_t * xrow, int nb,
+                                            const zt_yblock_info * infos) {
+    const __m128i lowMask = _mm_set1_epi8(0xF);
+    const __m128i ones16 = _mm_set1_epi16(1);
+    __m128 acc_0 = _mm_setzero_ps();
+    __m128 acc_1 = _mm_setzero_ps();
+    __m128 acc_2 = _mm_setzero_ps();
+    __m128 acc_3 = _mm_setzero_ps();
+    for (int ib = 0; ib + 1 < nb; ib += 2) {
+        const auto * xb0 = (const zt_block_q4_0 *) xrow + ib;
+        const auto * xb1 = (const zt_block_q4_0 *) xrow + ib + 1;
+        const __m128i q0 = _mm_loadu_si128((const __m128i *) xb0->qs);
+        const __m128i q1 = _mm_loadu_si128((const __m128i *) xb1->qs);
+        const __m128i q0_lo = _mm_and_si128(lowMask, q0);
+        const __m128i q0_hi = _mm_and_si128(lowMask, _mm_srli_epi64(q0, 4));
+        const __m128i q1_lo = _mm_and_si128(lowMask, q1);
+        const __m128i q1_hi = _mm_and_si128(lowMask, _mm_srli_epi64(q1, 4));
+        __m128i i32_0 = _mm_madd_epi16(_mm_maddubs_epi16(q0_lo, infos[ib].y0), ones16);
+        i32_0 = _mm_sub_epi32(i32_0, infos[ib].corr0);
+        __m128i i32_1 = _mm_madd_epi16(_mm_maddubs_epi16(q0_hi, infos[ib].y1), ones16);
+        i32_1 = _mm_sub_epi32(i32_1, infos[ib].corr1);
+        __m128i i32_2 = _mm_madd_epi16(_mm_maddubs_epi16(q1_lo, infos[ib + 1].y0), ones16);
+        i32_2 = _mm_sub_epi32(i32_2, infos[ib + 1].corr0);
+        __m128i i32_3 = _mm_madd_epi16(_mm_maddubs_epi16(q1_hi, infos[ib + 1].y1), ones16);
+        i32_3 = _mm_sub_epi32(i32_3, infos[ib + 1].corr1);
+
+        const __m128 d_0_1 = _mm_set1_ps(zt_f16_to_f32(xb0->d) * infos[ib].d);
+        const __m128 d_2_3 = _mm_set1_ps(zt_f16_to_f32(xb1->d) * infos[ib + 1].d);
+        acc_0 = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(i32_0), d_0_1), acc_0);
+        acc_1 = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(i32_1), d_0_1), acc_1);
+        acc_2 = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(i32_2), d_2_3), acc_2);
+        acc_3 = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(i32_3), d_2_3), acc_3);
+    }
+    return zt_hsum_float_4x4(acc_0, acc_1, acc_2, acc_3);
+}
+
+static inline void zt_q8_matmul_rows(const uint8_t * rows, int64_t row_stride,
+                                     int nb, int n_tok, float * out,
+                                     int64_t out_stride, const float * bias,
+                                     int64_t row_start, int64_t row_end,
+                                     const int8_t * yqs, const float * yd) {
+    static thread_local std::vector<float> sums;
+    sums.resize((size_t) n_tok);
+    for (int64_t row = row_start; row < row_end; ++row) {
+        std::fill(sums.begin(), sums.end(), 0.0f);
+        const uint8_t * wrow = rows + row_stride * row;
+        for (int ib = 0; ib < nb; ++ib) {
+            const auto * wb = (const zt_q8_block *) (wrow + (size_t) ib * sizeof(zt_q8_block));
+            const float dx = zt_f16_to_f32(wb->d);
+            const int8_t * yptr = yqs + (size_t) ib * n_tok * 32;
+            const float * dptr = yd + (size_t) ib * n_tok;
+            for (int t = 0; t < n_tok; ++t) {
+                const int sumi = zt_dot_q8_0_q8_0_32(wb->qs, yptr + (size_t) t * 32);
+                sums[t] += (float) sumi * (dx * dptr[t]);
+            }
+        }
+        const float b = bias ? bias[row] : 0.0f;
+        for (int t = 0; t < n_tok; ++t) {
+            out[(size_t) t * out_stride + row] = bias ? sums[t] + b : sums[t];
+        }
+    }
+}
+
+#endif
+
+// Pack every token of an F32 matrix into block-major Q8_0 rows once per op.
+static void zt_pack_q8_tokens(const ggml_tensor * x, int ith, int nth,
+                              int8_t * yqs, float * yd) {
+    const int cols = (int) x->ne[0];
+    const int n_tok = (int) x->ne[1];
+    const int nb = cols / 32;
+    static thread_local std::vector<uint8_t> tmp;
+    const size_t row_size = (size_t) nb * sizeof(zt_q8_block);
+    const size_t x_row_bytes = x->nb[1];
+    const auto from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    tmp.resize(row_size);
+    for (int t = ith; t < n_tok; t += nth) {
+        const char * token = (const char *) x->data + (size_t) t * x_row_bytes;
+        from_float((const float *) token, tmp.data(), cols);
+        for (int ib = 0; ib < nb; ++ib) {
+            const auto * yb = (const zt_q8_block *) (tmp.data() +
+                                                     (size_t) ib * sizeof(zt_q8_block));
+            memcpy(yqs + ((size_t) ib * n_tok + t) * 32, yb->qs, 32);
+            yd[(size_t) ib * n_tok + t] = zt_f16_to_f32(yb->d);
+        }
+    }
+}
+
+static void zt_quantized_matmul(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    auto * ws = static_cast<zt_pack_workspace *>(userdata);
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    const float * bias = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
+    const int cols = (int) w->ne[0];
+    const int n_tok = (int) x->ne[1];
+    const int nb = cols / 32;
+    const auto * rows = (const uint8_t *) w->data;
+    const size_t n_blocks = (size_t) nb * n_tok;
+
+    int8_t * yqs = nullptr;
+    const float * yd = nullptr;
+    int phase = 0;
+    int exit_gen = 0;
+    if (nth > 1) {
+        // ggml runs custom ops on all OpenMP team threads with nth == team size.
+        // Both barriers below also make workspace reuse safe without relying on
+        // the caller's barrier between consecutive graph nodes.
+        std::unique_lock<std::mutex> lock(ws->mu);
+        if (ws->arrived == 0) {
+            ws->phase++;
+            ws->pack_ready = false;
+            ws->pack_done = 0;
+            ws->exit_done = 0;
+            ws->yqs.resize(n_blocks * 32);
+            ws->yd.resize(n_blocks);
+        }
+        phase = ws->phase;
+        exit_gen = ws->exit_generation;
+        ws->arrived++;
+        lock.unlock();
+
+        zt_pack_q8_tokens(x, ith, nth, ws->yqs.data(), ws->yd.data());
+
+        lock.lock();
+        ws->pack_done++;
+        if (ws->pack_done == nth) {
+            ws->pack_ready = true;
+            ws->pack_cv.notify_all();
+        } else {
+            ws->pack_cv.wait(lock, [&] {
+                return ws->pack_ready && ws->phase == phase;
+            });
+        }
+        yqs = ws->yqs.data();
+        yd = ws->yd.data();
+        lock.unlock();
+    } else {
+        ws->yqs.resize(n_blocks * 32);
+        ws->yd.resize(n_blocks);
+        zt_pack_q8_tokens(x, ith, nth, ws->yqs.data(), ws->yd.data());
+        yqs = ws->yqs.data();
+        yd = ws->yd.data();
+    }
+
+    const int64_t row_start = w->ne[1] * ith / nth;
+    const int64_t row_end = w->ne[1] * (ith + 1) / nth;
+    zt_q8_matmul_rows(rows, w->nb[1], nb, n_tok, (float *) dst->data,
+                      dst->ne[0], bias, row_start, row_end, yqs, yd);
+
+    if (nth > 1) {
+        std::unique_lock<std::mutex> lock(ws->mu);
+        ws->exit_done++;
+        if (ws->exit_done == nth) {
+            ws->arrived = 0;
+            ws->pack_done = 0;
+            ws->exit_done = 0;
+            ws->pack_ready = false;
+            ws->exit_generation++;
+            ws->exit_cv.notify_all();
+        } else {
+            ws->exit_cv.wait(lock, [&] {
+                return ws->exit_generation != exit_gen;
+            });
+        }
+    }
+}
+#endif
+
 // The synchronization saving is specific to GGML's OpenMP execution path.
 // Query the loaded backend: the wrapper and GGML can be built separately.
 static bool zt_use_fused_decode() {
@@ -190,16 +608,29 @@ static bool zt_use_fused_decode() {
 static void zt_quantized_matvec(ggml_tensor * dst, int ith, int nth, void *) {
     const ggml_tensor * w = dst->src[0];
     const int cols = (int) w->ne[0];
-    const auto dot = ggml_get_type_traits_cpu(w->type)->vec_dot;
+    const auto * rows = (const uint8_t *) w->data;
+    const float * bias = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
+    float * out = (float *) dst->data;
+    const int64_t end = w->ne[1] * (ith + 1) / nth;
     // Replicating this small conversion avoids a team barrier on every matvec.
     // Contiguous, fixed row ranges also avoid inter-worker chunk scheduling.
     alignas(64) uint8_t input[ZT_INPUT_ROW_BYTES];
     ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(
         (const float *) dst->src[1]->data, input, cols);
-    const auto * rows = (const uint8_t *) w->data;
-    const float * bias = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
-    float * out = (float *) dst->data;
-    const int64_t end = w->ne[1] * (ith + 1) / nth;
+#if defined(ZT_X86_FAST_KERNELS)
+    if (w->type == GGML_TYPE_Q4_0 && cols % 64 == 0 && cols / 32 <= 128) {
+        const int nb = cols / 32;
+        zt_yblock_info infos[128];
+        zt_prepare_yblock_info(input, nb, infos);
+        for (int64_t row = w->ne[1] * ith / nth; row < end; ++row) {
+            const float value = zt_dot_q4_0_q8_0_kernel(
+                rows + w->nb[1] * row, nb, infos);
+            out[row] = bias ? value + bias[row] : value;
+        }
+        return;
+    }
+#endif
+    const auto dot = ggml_get_type_traits_cpu(w->type)->vec_dot;
     for (int64_t row = w->ne[1] * ith / nth; row < end; ++row) {
         float value;
         dot(cols, &value, 0, rows + w->nb[1] * row, 0, input, 0, 1);
@@ -235,7 +666,8 @@ static void zt_local_scores(ggml_tensor * dst, int ith, int nth, void *) {
     }
 }
 
-static ggml_tensor * zt_linear(ggml_context * c, ggml_tensor * w, ggml_tensor * x,
+static ggml_tensor * zt_linear(ggml_context * c, zt_pack_workspace * ws,
+                               ggml_tensor * w, ggml_tensor * x,
                                ggml_tensor * bias = nullptr) {
     if (zt_use_fused_decode() && (w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q8_0) &&
         ggml_get_type_traits_cpu(w->type)->nrows == 1 &&
@@ -248,15 +680,30 @@ static ggml_tensor * zt_linear(ggml_context * c, ggml_tensor * w, ggml_tensor * 
         return ggml_custom_4d(c, GGML_TYPE_F32, w->ne[1], 1, 1, 1, args, bias ? 3 : 2,
                               zt_quantized_matvec, GGML_N_TASKS_MAX, nullptr);
     }
+#if defined(ZT_X86_FAST_KERNELS)
+    if (zt_use_fused_decode() && w->type == GGML_TYPE_Q8_0 &&
+        ggml_get_type_traits_cpu(w->type)->nrows == 1 &&
+        ggml_is_matrix(w) && ggml_is_matrix(x) && ggml_is_contiguous(x) &&
+        x->type == GGML_TYPE_F32 && x->ne[0] == w->ne[0] &&
+        x->ne[2] == 1 && x->ne[3] == 1 && x->ne[1] > 1 && x->ne[1] <= 512 &&
+        ggml_row_size(GGML_TYPE_Q8_0, w->ne[0]) <= ZT_INPUT_ROW_BYTES &&
+        (!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
+                   ggml_is_vector(bias) && bias->ne[0] == w->ne[1]))) {
+        ggml_tensor * args[] = { w, x, bias };
+        return ggml_custom_4d(c, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, args,
+                              bias ? 3 : 2, zt_quantized_matmul, GGML_N_TASKS_MAX, ws);
+    }
+#endif
     ggml_tensor * y = ggml_mul_mat(c, w, x);
     return bias ? ggml_add(c, y, bias) : y;
 }
 
 // nn.Sequential(Linear, SiLU, Dropout, Linear) — dropout is inference-inert.
-static ggml_tensor * zt_feed_forward(ggml_context * c, ggml_tensor * x, const zt_ffn & f) {
-    x = zt_linear(c, f.up_w, x, f.up_b);
+static ggml_tensor * zt_feed_forward(ggml_context * c, zt_pack_workspace * ws,
+                                     ggml_tensor * x, const zt_ffn & f) {
+    x = zt_linear(c, ws, f.up_w, x, f.up_b);
     x = ggml_silu(c, x);
-    return zt_linear(c, f.down_w, x, f.down_b);
+    return zt_linear(c, ws, f.down_w, x, f.down_b);
 }
 
 static ggml_tensor * zt_rope(ggml_context * c, ggml_tensor * x, ggml_tensor * pos,
@@ -271,14 +718,15 @@ static ggml_tensor * zt_rope(ggml_context * c, ggml_tensor * x, ggml_tensor * po
 // Attention with no KV cache: the whole sequence attends to itself. Used by the
 // bidirectional text encoder, where batch 1 means no padding and therefore no
 // mask at all.
-static ggml_tensor * zt_attn_full(ggml_context * c, const zt_attn & w, ggml_tensor * cur,
+static ggml_tensor * zt_attn_full(ggml_context * c, zt_pack_workspace * ws,
+                                  const zt_attn & w, ggml_tensor * cur,
                                   ggml_tensor * pos, int n_tok, int n_head,
                                   int d_model, float theta) {
     const int d_head = d_model / n_head;
 
-    ggml_tensor * Q = ggml_reshape_3d(c, ggml_mul_mat(c, w.q, cur), d_head, n_head, n_tok);
-    ggml_tensor * K = ggml_reshape_3d(c, ggml_mul_mat(c, w.k, cur), d_head, n_head, n_tok);
-    ggml_tensor * V = ggml_reshape_3d(c, ggml_mul_mat(c, w.v, cur), d_head, n_head, n_tok);
+    ggml_tensor * Q = ggml_reshape_3d(c, zt_linear(c, ws, w.q, cur), d_head, n_head, n_tok);
+    ggml_tensor * K = ggml_reshape_3d(c, zt_linear(c, ws, w.k, cur), d_head, n_head, n_tok);
+    ggml_tensor * V = ggml_reshape_3d(c, zt_linear(c, ws, w.v, cur), d_head, n_head, n_tok);
 
     Q = zt_rope(c, Q, pos, d_head, theta);
     K = zt_rope(c, K, pos, d_head, theta);
@@ -291,14 +739,15 @@ static ggml_tensor * zt_attn_full(ggml_context * c, const zt_attn & w, ggml_tens
     ggml_tensor * Vt  = ggml_cont(c, ggml_permute(c, V, 1, 2, 0, 3)); // (T, dh, H)
     ggml_tensor * kqv = ggml_mul_mat(c, Vt, kq);                      // (dh, T, H)
     ggml_tensor * out = ggml_cont_2d(c, ggml_permute(c, kqv, 0, 2, 1, 3), d_model, n_tok);
-    return ggml_mul_mat(c, w.o, out);
+    return zt_linear(c, ws, w.o, out);
 }
 
 // Self-attention against a persistent KV cache. Appends this call's tokens at
 // `kv_head` and attends over the first `n_kv` positions. No mask is needed:
 // every cached position is real, and causal order is guaranteed by the order of
 // the calls — see zerotts_begin for why the voice block gets away with this too.
-static ggml_tensor * zt_attn_cached(ggml_context * c, ggml_cgraph * gf,
+static ggml_tensor * zt_attn_cached(ggml_context * c, zt_pack_workspace * ws,
+                                    ggml_cgraph * gf,
                                     const zt_attn & w, ggml_tensor * cur,
                                     ggml_tensor * k_cache, ggml_tensor * v_cache,
                                     ggml_tensor * pos, int n_tok, int kv_head, int n_kv,
@@ -307,18 +756,18 @@ static ggml_tensor * zt_attn_cached(ggml_context * c, ggml_cgraph * gf,
     const size_t es     = sizeof(float);
 
     if (w.qkv) {  // only local, single-position graphs use stacked projections
-        ggml_tensor * args[] = { zt_linear(c, w.qkv, cur), k_cache, v_cache };
+        ggml_tensor * args[] = { zt_linear(c, ws, w.qkv, cur), k_cache, v_cache };
         ggml_tensor * scores = ggml_custom_4d(c, GGML_TYPE_F32, n_kv, 1, n_head, 1, args, 3,
                                               zt_local_scores, GGML_N_TASKS_MAX, nullptr);
         scores = ggml_soft_max_ext(c, scores, nullptr, 1.0f / sqrtf((float) d_head), 0.0f);
         ggml_tensor * values = ggml_view_3d(c, v_cache, n_kv, d_head, n_head,
                                             es * n_ctx, es * n_ctx * d_head, 0);
         ggml_tensor * out = ggml_cont_2d(c, ggml_mul_mat(c, values, scores), d_model, 1);
-        return zt_linear(c, w.o, out);
+        return zt_linear(c, ws, w.o, out);
     }
-    ggml_tensor * Q = ggml_reshape_3d(c, zt_linear(c, w.q, cur), d_head, n_head, n_tok);
-    ggml_tensor * K = ggml_reshape_3d(c, zt_linear(c, w.k, cur), d_head, n_head, n_tok);
-    ggml_tensor * V = zt_linear(c, w.v, cur);
+    ggml_tensor * Q = ggml_reshape_3d(c, zt_linear(c, ws, w.q, cur), d_head, n_head, n_tok);
+    ggml_tensor * K = ggml_reshape_3d(c, zt_linear(c, ws, w.k, cur), d_head, n_head, n_tok);
+    ggml_tensor * V = zt_linear(c, ws, w.v, cur);
 
     if (pos) {
         Q = zt_rope(c, Q, pos, d_head, theta);
@@ -344,7 +793,7 @@ static ggml_tensor * zt_attn_cached(ggml_context * c, ggml_cgraph * gf,
 
     ggml_tensor * kqv = ggml_mul_mat(c, Vall, kq);                    // (dh, n_tok, H)
     ggml_tensor * out = ggml_cont_2d(c, ggml_permute(c, kqv, 0, 2, 1, 3), d_model, n_tok);
-    return zt_linear(c, w.o, out);
+    return zt_linear(c, ws, w.o, out);
 }
 
 // Cross-attention onto the text, whose K/V were projected once per segment (see
@@ -352,7 +801,8 @@ static ggml_tensor * zt_attn_cached(ggml_context * c, ggml_cgraph * gf,
 // `text_states` as an input on *every* frame and so re-runs both projections
 // over the whole text each time — 9 layers x 2 x L x 768 x 768, which at a
 // typical L is the same order of work as the rest of the decoder step.
-static ggml_tensor * zt_cross_attn(ggml_context * c, const zt_attn & w, ggml_tensor * cur,
+static ggml_tensor * zt_cross_attn(ggml_context * c, zt_pack_workspace * ws,
+                                   const zt_attn & w, ggml_tensor * cur,
                                    ggml_tensor * k_cache, ggml_tensor * v_cache,
                                    ggml_tensor * pos, int n_tok, int n_text,
                                    int n_head, int d_model, int max_text,
@@ -360,7 +810,7 @@ static ggml_tensor * zt_cross_attn(ggml_context * c, const zt_attn & w, ggml_ten
     const int    d_head = d_model / n_head;
     const size_t es     = sizeof(float);
 
-    ggml_tensor * Q = ggml_reshape_3d(c, ggml_mul_mat(c, w.q, cur), d_head, n_head, n_tok);
+    ggml_tensor * Q = ggml_reshape_3d(c, zt_linear(c, ws, w.q, cur), d_head, n_head, n_tok);
     if (qk_norm) {
         // RMS over d_head, per head. RoPE is a rotation and preserves the norm,
         // so normalizing before it matches CrossAttention.qk_norm's "before".
@@ -379,7 +829,7 @@ static ggml_tensor * zt_cross_attn(ggml_context * c, const zt_attn & w, ggml_ten
 
     ggml_tensor * kqv = ggml_mul_mat(c, Vall, kq);
     ggml_tensor * out = ggml_cont_2d(c, ggml_permute(c, kqv, 0, 2, 1, 3), d_model, n_tok);
-    return ggml_mul_mat(c, w.o, out);
+    return zt_linear(c, ws, w.o, out);
 }
 
 // ── loading ─────────────────────────────────────────────────────────────────
@@ -629,12 +1079,12 @@ static bool zt_build_local_graph(zerotts_context * m, int depth, zt_local_graph 
     for (int i = 0; i < hp.local_n_layers; i++) {
         const zt_loc_layer & l = m->loc[i];
         ggml_tensor * a = zt_layer_norm(c, x, l.n_attn, hp.layer_norm_eps);
-        a = zt_attn_cached(c, g.gf, l.attn, a, m->lkv_k[i], m->lkv_v[i],
+        a = zt_attn_cached(c, &m->pack_ws, g.gf, l.attn, a, m->lkv_k[i], m->lkv_v[i],
                            /*pos*/ nullptr, 1, /*kv_head*/ depth, /*n_kv*/ depth + 1,
                            hp.local_n_heads, hp.d_model, hp.n_depth, hp.rope_theta);
         x = ggml_add(c, x, a);
         ggml_tensor * f = zt_layer_norm(c, x, l.n_ffn, hp.layer_norm_eps);
-        x = ggml_add(c, x, zt_feed_forward(c, f, l.ffn));
+        x = ggml_add(c, x, zt_feed_forward(c, &m->pack_ws, f, l.ffn));
     }
     ggml_tensor * hid = ggml_norm(c, x, hp.layer_norm_eps);
     hid = ggml_add(c, ggml_mul(c, hid, m->local_ln_f_w), m->local_ln_f_b);
@@ -650,7 +1100,7 @@ static bool zt_build_local_graph(zerotts_context * m, int depth, zt_local_graph 
         ggml_tensor * rows = ggml_get_rows(c, m->text_embed, g.in_ctrl_ids);  // (d, 2)
         g.logits = ggml_mul_mat(c, rows, hid);                                // (2, 1)
     } else {
-        g.logits = zt_linear(c, m->audio_head[depth - 1], hid);               // (C, 1)
+        g.logits = zt_linear(c, &m->pack_ws, m->audio_head[depth - 1], hid);  // (C, 1)
     }
     ggml_set_output(g.logits);
     ggml_build_forward_expand(g.gf, g.logits);
@@ -872,10 +1322,11 @@ static bool zt_run_text(zerotts_context * m, const int32_t * ids, int n_text) {
     for (int i = 0; i < hp.n_layers; i++) {
         const zt_txt_layer & l = m->txt[i];
         ggml_tensor * a = zt_layer_norm(c, x, l.n_attn, hp.layer_norm_eps);
-        a = zt_attn_full(c, l.attn, a, in_pos, n_text, hp.n_heads, hp.d_model, hp.rope_theta);
+        a = zt_attn_full(c, &m->pack_ws, l.attn, a, in_pos, n_text,
+                         hp.n_heads, hp.d_model, hp.rope_theta);
         x = ggml_add(c, x, a);
         ggml_tensor * f = zt_layer_norm(c, x, l.n_ffn, hp.layer_norm_eps);
-        x = ggml_add(c, x, zt_feed_forward(c, f, l.ffn));
+        x = ggml_add(c, x, zt_feed_forward(c, &m->pack_ws, f, l.ffn));
     }
     ggml_tensor * states = ggml_norm(c, x, hp.layer_norm_eps);
     states = ggml_add(c, ggml_mul(c, states, m->text_ln_f_w), m->text_ln_f_b);
@@ -885,11 +1336,11 @@ static bool zt_run_text(zerotts_context * m, const int32_t * ids, int n_text) {
         const zt_dec_layer & l = m->dec[i];
         ggml_tensor * ctxn = zt_layer_norm(c, states, l.n_context, hp.layer_norm_eps);
 
-        ggml_tensor * K = ggml_reshape_3d(c, ggml_mul_mat(c, l.cross_a.k, ctxn),
+        ggml_tensor * K = ggml_reshape_3d(c, zt_linear(c, &m->pack_ws, l.cross_a.k, ctxn),
                                           d_head, hp.n_heads, n_text);
         if (hp.cross_qk_norm) K = ggml_rms_norm(c, K, hp.qk_norm_eps);
         K = zt_rope(c, K, in_pos, d_head, hp.rope_theta);
-        ggml_tensor * V = ggml_mul_mat(c, l.cross_a.v, ctxn);        // (d, L)
+        ggml_tensor * V = zt_linear(c, &m->pack_ws, l.cross_a.v, ctxn);  // (d, L)
 
         ggml_tensor * k_dst = ggml_view_1d(c, m->cx_k[i], (int64_t) n_text * hp.d_model, 0);
         ggml_build_forward_expand(s.gf,
@@ -932,13 +1383,13 @@ static bool zt_run_voice_prefix(zerotts_context * m, const float * voice) {
     for (int i = 0; i < hp.n_layers; i++) {
         const zt_dec_layer & l = m->dec[i];
         ggml_tensor * a = zt_layer_norm(c, x, l.n_self, hp.layer_norm_eps);
-        a = zt_attn_cached(c, s.gf, l.self_a, a, m->kv_k[i], m->kv_v[i], in_pos,
+        a = zt_attn_cached(c, &m->pack_ws, s.gf, l.self_a, a, m->kv_k[i], m->kv_v[i], in_pos,
                            V, /*kv_head*/ 0, /*n_kv*/ V, hp.n_heads, hp.d_model,
                            m->n_ctx, hp.rope_theta);
         x = ggml_add(c, x, a);
         // no cross-attention: cross_query_mask zeroes it for the voice block
         ggml_tensor * f = zt_layer_norm(c, x, l.n_ffn, hp.layer_norm_eps);
-        x = ggml_add(c, x, zt_feed_forward(c, f, l.ffn));
+        x = ggml_add(c, x, zt_feed_forward(c, &m->pack_ws, f, l.ffn));
     }
     ggml_build_forward_expand(s.gf, x);
 
@@ -986,19 +1437,19 @@ static bool zt_run_decoder_step(zerotts_context * m, const int32_t * codes, int 
     for (int i = 0; i < hp.n_layers; i++) {
         const zt_dec_layer & l = m->dec[i];
         ggml_tensor * a = zt_layer_norm(c, x, l.n_self, hp.layer_norm_eps);
-        a = zt_attn_cached(c, s.gf, l.self_a, a, m->kv_k[i], m->kv_v[i], in_pos,
+        a = zt_attn_cached(c, &m->pack_ws, s.gf, l.self_a, a, m->kv_k[i], m->kv_v[i], in_pos,
                            1, kv_head, n_kv, hp.n_heads, hp.d_model, m->n_ctx,
                            hp.rope_theta);
         x = ggml_add(c, x, a);
 
         ggml_tensor * q = zt_layer_norm(c, x, l.n_cross, hp.layer_norm_eps);
-        q = zt_cross_attn(c, l.cross_a, q, m->cx_k[i], m->cx_v[i], in_pos, 1,
+        q = zt_cross_attn(c, &m->pack_ws, l.cross_a, q, m->cx_k[i], m->cx_v[i], in_pos, 1,
                           m->n_text, hp.n_heads, hp.d_model, ZT_MAX_TEXT,
                           hp.cross_qk_norm != 0, hp.qk_norm_eps, hp.rope_theta);
         x = ggml_add(c, x, q);
 
         ggml_tensor * f = zt_layer_norm(c, x, l.n_ffn, hp.layer_norm_eps);
-        x = ggml_add(c, x, zt_feed_forward(c, f, l.ffn));
+        x = ggml_add(c, x, zt_feed_forward(c, &m->pack_ws, f, l.ffn));
     }
 
     ggml_tensor * out = ggml_norm(c, x, hp.layer_norm_eps);
