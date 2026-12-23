@@ -104,6 +104,7 @@ class DeviceResources:
     cpu_arch: str
     cpu_variant: str
     cpu_weak: bool
+    physical_cpu_count: int | None = None
 
     @property
     def max_tts_voices(self) -> int | None:
@@ -288,6 +289,7 @@ def memory_capacity_bytes() -> int | None:
 _EDGE_ZEROTTS_VARIANTS: frozenset[str] = frozenset(
     str(variant).lower() for variant in ZEROTTS_EDGE_VARIANTS
 )
+_UNKNOWN_CPU_VARIANTS: frozenset[str] = frozenset({"", "unknown"})
 _WEAK_CPU_HIGH_THREAD_THRESHOLD = 4
 
 
@@ -329,7 +331,7 @@ def _is_weak_cpu(cpu_arch: str, cpu_variant: str) -> bool:
     """Return whether CPU capability is confirmed weak; unknown probes are not weak."""
     normalized_arch = cpu_arch.strip().lower()
     normalized_variant = cpu_variant.strip().lower()
-    if normalized_variant in {"", "unknown"}:
+    if normalized_variant in _UNKNOWN_CPU_VARIANTS:
         return False
     if normalized_arch in {"aarch64", "arm64"}:
         return normalized_variant != ZeroTtsVariant.ARM_DOTPROD.value
@@ -338,12 +340,36 @@ def _is_weak_cpu(cpu_arch: str, cpu_variant: str) -> bool:
     return normalized_variant == ZeroTtsVariant.COMPAT.value
 
 
+def _engine_cpu_risk_reason(tts_engine: str, cpu_variant: str) -> str | None:
+    """Return a distinct warning reason for edge versus unknown ZeroTTS variants."""
+    if tts_engine != TtsEngine.ZEROTTS:
+        return None
+    normalized_variant = cpu_variant.strip().lower()
+    if normalized_variant in _EDGE_ZEROTTS_VARIANTS:
+        return f"{tts_engine} on edge CPU variant {cpu_variant.strip()}"
+    if normalized_variant in _UNKNOWN_CPU_VARIANTS:
+        return f"{tts_engine} on unknown CPU variant"
+    return None
+
+
 def _engine_cpu_risk(tts_engine: str, cpu_variant: str) -> bool:
     """Return whether the selected TTS engine is likely slow on detected CPU."""
-    if tts_engine != TtsEngine.ZEROTTS:
-        return False
-    normalized_variant = cpu_variant.strip().lower()
-    return normalized_variant in _EDGE_ZEROTTS_VARIANTS or normalized_variant in {"", "unknown"}
+    return _engine_cpu_risk_reason(tts_engine, cpu_variant) is not None
+
+
+def _thread_reduction_action(
+    resources: DeviceResources,
+    cpu_threads: int,
+) -> str | None:
+    """Suggest fewer threads only when CPU_THREADS exceeds physical cores on SMT CPUs."""
+    physical_cpu_count = resources.physical_cpu_count
+    if physical_cpu_count is None or physical_cpu_count < 1:
+        return None
+    if resources.cpu_count <= physical_cpu_count:
+        return None
+    if cpu_threads <= physical_cpu_count:
+        return None
+    return f"reduce CPU_THREADS (currently {cpu_threads}; try {physical_cpu_count})"
 
 
 def warn_if_weak_device(
@@ -376,7 +402,8 @@ def warn_if_weak_device(
     memory_tier_weak = resources.tier == DeviceTier.WEAK
     confirmed_low_total_memory = memory_tier_weak and not memory_capacity_unknown
     cpu_limited = resources.cpu_count <= 2
-    engine_risk = _engine_cpu_risk(tts_engine, resources.cpu_variant)
+    engine_risk_reason = _engine_cpu_risk_reason(tts_engine, resources.cpu_variant)
+    engine_risk = engine_risk_reason is not None
     weak_cpu_high_threads = resources.cpu_weak and cpu_threads > _WEAK_CPU_HIGH_THREAD_THRESHOLD
     if not (
         memory_capacity_unknown
@@ -404,10 +431,8 @@ def warn_if_weak_device(
         reasons.append("low available RAM")
     elif low_headroom:
         reasons.append("low memory headroom")
-    if engine_risk:
-        reasons.append(
-            f"{tts_engine} on edge/unknown CPU variant {resources.cpu_variant or 'unknown'}"
-        )
+    if engine_risk_reason is not None:
+        reasons.append(engine_risk_reason)
     if weak_cpu_high_threads:
         reasons.append(f"high CPU_THREADS={cpu_threads} on weak CPU")
 
@@ -442,8 +467,8 @@ def warn_if_weak_device(
 
     actions: list[str] = []
     cpu_pressure = resources.cpu_weak or cpu_limited or engine_risk
-    if cpu_threads > 2 and cpu_pressure:
-        actions.append(f"reduce CPU_THREADS (currently {cpu_threads}; try 2)")
+    if cpu_pressure and (reduction_action := _thread_reduction_action(resources, cpu_threads)):
+        actions.append(reduction_action)
     if confirmed_low_total_memory or memory_pressure:
         actions.append("reduce voice/cache/audio load or free memory")
     if memory_unknown:
@@ -466,14 +491,15 @@ def warn_if_weak_device(
     else:
         prefix = "Engine/CPU compatibility warning"
     _LOGGER.warning(
-        "%s (%s): memory_tier=%s cpu_count=%d cpu_arch=%s cpu_variant=%s cpu_weak=%s "
-        "cpu_threads=%d available_memory_mb=%s memory_capacity_mb=%s "
-        "stt_engine=%s tts_engine=%s voices=%d estimated_tts_minimum_mb=%.0f "
-        "ram_cache_max_mb=%.0f. %s %s",
+        "%s (%s): memory_tier=%s cpu_count=%d physical_cpu_count=%s cpu_arch=%s "
+        "cpu_variant=%s cpu_weak=%s cpu_threads=%d available_memory_mb=%s "
+        "memory_capacity_mb=%s stt_engine=%s tts_engine=%s voices=%d "
+        "estimated_tts_minimum_mb=%.0f ram_cache_max_mb=%.0f. %s %s",
         prefix,
         ", ".join(reasons),
         resources.tier,
         resources.cpu_count,
+        resources.physical_cpu_count if resources.physical_cpu_count is not None else "unknown",
         resources.cpu_arch or "unknown",
         resources.cpu_variant or "unknown",
         resources.cpu_weak,
@@ -504,6 +530,7 @@ def _classify(memory_bytes: int | None) -> DeviceTier:
 def detect_device_resources() -> DeviceResources:
     """Inspect process-visible CPU and RAM and log the resulting resource tier."""
     cpu_count = available_cpu_count()
+    physical_cpu_count = available_cpu_count(only_physical_cores=True)
     memory_bytes = available_memory_bytes()
     capacity_bytes = memory_capacity_bytes()
     cpu_arch = platform.machine().strip().lower()
@@ -512,10 +539,12 @@ def detect_device_resources() -> DeviceResources:
     cpu_weak = _is_weak_cpu(cpu_arch, cpu_variant)
     tier = _classify(capacity_bytes)
     _LOGGER.info(
-        "Detected device resources: memory_tier=%s cpu_count=%d cpu_arch=%s "
-        "cpu_variant=%s cpu_weak=%s available_memory_mb=%s memory_capacity_mb=%s",
+        "Detected device resources: memory_tier=%s cpu_count=%d physical_cpu_count=%d "
+        "cpu_arch=%s cpu_variant=%s cpu_weak=%s available_memory_mb=%s "
+        "memory_capacity_mb=%s",
         tier,
         cpu_count,
+        physical_cpu_count,
         cpu_arch or "unknown",
         cpu_variant or "unknown",
         cpu_weak,
@@ -530,4 +559,5 @@ def detect_device_resources() -> DeviceResources:
         cpu_arch,
         cpu_variant,
         cpu_weak,
+        physical_cpu_count,
     )

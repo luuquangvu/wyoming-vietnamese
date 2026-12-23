@@ -243,6 +243,59 @@ def test_engine_cpu_risk(
     assert resources._engine_cpu_risk(tts_engine, cpu_variant) is expected
 
 
+@pytest.mark.parametrize(
+    ("tts_engine", "cpu_variant", "expected"),
+    [
+        ("zerotts", "compat", "zerotts on edge CPU variant compat"),
+        ("zerotts", "sse4", "zerotts on edge CPU variant sse4"),
+        ("zerotts", "avx", "zerotts on edge CPU variant avx"),
+        ("zerotts", "unknown", "zerotts on unknown CPU variant"),
+        ("zerotts", "", "zerotts on unknown CPU variant"),
+        ("zerotts", "avx2", None),
+        ("zerotts", "arm_dotprod", None),
+        ("nghitts", "sse4", None),
+    ],
+)
+def test_engine_cpu_risk_reason_separates_edge_and_unknown_variants(
+    tts_engine: str,
+    cpu_variant: str,
+    expected: str | None,
+) -> None:
+    """Describe edge and unknown CPU variant risks distinctly."""
+    assert resources._engine_cpu_risk_reason(tts_engine, cpu_variant) == expected
+
+
+@pytest.mark.parametrize(
+    ("cpu_count", "physical_cpu_count", "cpu_threads", "expected"),
+    [
+        (4, 2, 4, "reduce CPU_THREADS (currently 4; try 2)"),
+        (8, 4, 8, "reduce CPU_THREADS (currently 8; try 4)"),
+        (4, 4, 4, None),
+        (4, 2, 2, None),
+        (4, None, 4, None),
+        (4, 0, 4, None),
+    ],
+)
+def test_thread_reduction_action_only_targets_smt_oversubscription(
+    cpu_count: int,
+    physical_cpu_count: int | None,
+    cpu_threads: int,
+    expected: str | None,
+) -> None:
+    """Suggest lowering threads only when virtual SMT threads exceed physical cores."""
+    device = DeviceResources(
+        cpu_count,
+        8 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "sse4",
+        False,
+        physical_cpu_count,
+    )
+    assert resources._thread_reduction_action(device, cpu_threads) == expected
+
+
 def test_four_core_device_with_sixteen_gib_ram_uses_strong_policy() -> None:
     """CPU count does not lower resident voice or cache capacity when RAM is ample."""
     device = DeviceResources(
@@ -259,7 +312,11 @@ def test_detect_device_resources_logs_profile(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Combine CPU and memory probes and report their resource classification."""
-    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+
+    def available_cpu_count(*, only_physical_cores: bool = False) -> int:
+        return 4 if only_physical_cores else 8
+
+    monkeypatch.setattr(resources, "available_cpu_count", available_cpu_count)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 8 * 1024**3)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
@@ -275,9 +332,12 @@ def test_detect_device_resources_logs_profile(
         "x86_64",
         "avx2",
         False,
+        4,
     )
     assert "tier=strong" in caplog.text
     assert "memory_tier=strong" in caplog.text
+    assert "cpu_count=8" in caplog.text
+    assert "physical_cpu_count=4" in caplog.text
     assert "cpu_arch=x86_64" in caplog.text
     assert "cpu_variant=avx2" in caplog.text
     assert "cpu_weak=False" in caplog.text
@@ -288,7 +348,7 @@ def test_detect_device_resources_marks_weak_arm_as_weak(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Detect an Amlogic S912-like AArch64 host without DotProd as weak CPU."""
-    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 1180 * 1024**2)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 2918 * 1024**2)
     monkeypatch.setattr(resources.platform, "machine", lambda: "aarch64")
@@ -308,7 +368,7 @@ def test_detect_device_resources_keeps_capacity_tier_when_available_memory_is_lo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keep persistent cache/voice policy stable even under transient memory pressure."""
-    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 1024**3)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
@@ -324,7 +384,7 @@ def test_detect_device_resources_without_available_memory_keeps_capacity_tier(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Fall back to capacity tier and log unknown when available RAM is unreadable."""
-    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: None)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 4 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
@@ -342,7 +402,7 @@ def test_detect_device_resources_treats_unavailable_cpu_flags_as_unknown(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Do not mark a Windows or FreeBSD host as weak when CPU flags cannot be probed."""
-    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 8 * 1024**3)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "amd64")
@@ -362,6 +422,7 @@ def test_detect_device_resources_treats_unavailable_cpu_flags_as_unknown(
         "amd64",
         "unknown",
         False,
+        8,
     )
     assert "cpu_variant=unknown" in caplog.text
     assert "cpu_weak=False" in caplog.text
@@ -423,6 +484,7 @@ def test_warn_if_weak_device_reports_s912_weak_arm_and_guidance(
         "aarch64",
         "compat",
         True,
+        8,
     )
     with caplog.at_level("WARNING", logger=resources.__name__):
         resources.warn_if_weak_device(
@@ -440,11 +502,12 @@ def test_warn_if_weak_device_reports_s912_weak_arm_and_guidance(
     assert "memory_tier=average" in caplog.text
     assert "cpu_arch=aarch64" in caplog.text
     assert "cpu_variant=compat" in caplog.text
+    assert "physical_cpu_count=8" in caplog.text
     assert "cpu_threads=8" in caplog.text
     assert "stt_engine=zipformer" in caplog.text
     assert "estimated_tts_minimum_mb=876" in caplog.text
     assert "without a Python traceback" in caplog.text
-    assert "reduce CPU_THREADS (currently 8; try 2)" in caplog.text
+    assert "reduce CPU_THREADS" not in caplog.text
     assert "move the service to stronger hardware if problems persist" in caplog.text
 
 
@@ -506,6 +569,7 @@ def test_warn_if_weak_device_reports_zero_tts_engine_cpu_mismatch(
         "x86_64",
         "sse4",
         False,
+        2,
     )
     with caplog.at_level("WARNING", logger=resources.__name__):
         resources.warn_if_weak_device(
@@ -516,12 +580,94 @@ def test_warn_if_weak_device_reports_zero_tts_engine_cpu_mismatch(
             64 * 1024**2,
             stt_engine="gipformer",
         )
-    assert (
-        "Engine/CPU compatibility warning (zerotts on edge/unknown CPU variant sse4)" in caplog.text
-    )
+    assert "Engine/CPU compatibility warning (zerotts on edge CPU variant sse4)" in caplog.text
     assert "Inference may run slower than real time" in caplog.text
     assert "without a Python traceback" not in caplog.text
+    assert "physical_cpu_count=2" in caplog.text
     assert "reduce CPU_THREADS (currently 4; try 2)" in caplog.text
+    assert "use a lighter TTS engine/model" in caplog.text
+
+
+def test_warn_if_weak_device_skips_thread_reduction_without_smt(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Avoid advising fewer threads when CPU_THREADS already matches physical cores."""
+    device = DeviceResources(
+        4,
+        9 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "sse4",
+        False,
+        4,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "zerotts",
+            2,
+            4,
+            64 * 1024**2,
+            stt_engine="gipformer",
+        )
+    assert "Engine/CPU compatibility warning (zerotts on edge CPU variant sse4)" in caplog.text
+    assert "physical_cpu_count=4" in caplog.text
+    assert "reduce CPU_THREADS" not in caplog.text
+    assert "use a lighter TTS engine/model" in caplog.text
+
+
+def test_warn_if_weak_device_uses_physical_core_target_on_smt(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cap thread guidance to physical cores rather than a fixed low thread count."""
+    device = DeviceResources(
+        8,
+        9 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "sse4",
+        False,
+        4,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "zerotts",
+            2,
+            8,
+            64 * 1024**2,
+            stt_engine="gipformer",
+        )
+    assert "reduce CPU_THREADS (currently 8; try 4)" in caplog.text
+
+
+def test_warn_if_weak_device_reports_unknown_cpu_variant_separately(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Describe unknown CPU variants distinctly from known edge CPU variants."""
+    device = DeviceResources(
+        4,
+        9 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "unknown",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "zerotts",
+            2,
+            4,
+            64 * 1024**2,
+            stt_engine="gipformer",
+        )
+    assert "Engine/CPU compatibility warning (zerotts on unknown CPU variant)" in caplog.text
+    assert "edge CPU variant" not in caplog.text
+    assert "reduce CPU_THREADS" not in caplog.text
     assert "use a lighter TTS engine/model" in caplog.text
 
 
