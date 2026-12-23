@@ -350,7 +350,7 @@ def test_detect_device_resources_treats_unavailable_cpu_flags_as_unknown(
     monkeypatch.setattr(
         resources,
         "detect_cpu_variant",
-        lambda _flags: pytest.fail("variant should not be probed without CPU flags"),
+        lambda *_args, **_kwargs: pytest.fail("variant should not be probed without CPU flags"),
     )
     with caplog.at_level("INFO", logger=resources.__name__):
         detected = resources.detect_device_resources()
