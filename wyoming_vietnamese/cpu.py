@@ -48,7 +48,7 @@ def get_darwin_cpu_flags() -> set[str]:
 
     machine = platform.machine().lower()
     if machine in ("arm64", "aarch64"):
-        flags = {"asimd"}
+        flags: set[str] = set()
         with contextlib.suppress(Exception):
             out = subprocess.run(
                 ["sysctl", "-n", "hw.optional.arm.FEAT_DotProd"],
@@ -57,8 +57,10 @@ def get_darwin_cpu_flags() -> set[str]:
                 check=False,
                 timeout=_PROBE_TIMEOUT_SECONDS,
             )
-            if out.returncode == 0 and out.stdout.strip() == "1":
-                flags.update({"asimddp", "dotprod"})
+            if out.returncode == 0 and out.stdout.strip() in {"0", "1"}:
+                flags = {"asimd"}
+                if out.stdout.strip() == "1":
+                    flags.update({"asimddp", "dotprod"})
         return flags
 
     with contextlib.suppress(Exception):
@@ -78,6 +80,12 @@ def get_darwin_cpu_flags() -> set[str]:
 def get_host_cpu_flags() -> set[str]:
     """Parse and return CPU flags present across all cores from /proc/cpuinfo or sysctl.
 
+    An empty set means the flags are unavailable or could not be determined safely.
+    Every processor block must expose a flags/Features line; otherwise the whole probe
+    returns an empty set instead of treating missing processor data as compatible.
+    Flagless metadata blocks without a processor line (e.g. trailing Hardware/Revision
+    summary blocks on ARM) are ignored.
+
     Returns:
         Intersection set of lowercased CPU feature flags common to all online CPU cores.
     """
@@ -85,17 +93,30 @@ def get_host_cpu_flags() -> set[str]:
     if not cpuinfo.is_file():
         return get_darwin_cpu_flags()
 
+    try:
+        content = cpuinfo.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+
     core_flags: list[set[str]] = []
-    with contextlib.suppress(OSError):
-        for block in cpuinfo.read_text(encoding="utf-8", errors="replace").split("\n\n"):
-            block_flags: set[str] = set()
-            for line in block.splitlines():
-                if line.startswith(("flags", "Features")):
-                    parts = line.split(":", 1)
-                    if len(parts) == 2:
-                        block_flags.update(parts[1].strip().split())
-            if block_flags:
-                core_flags.append(block_flags)
+    for block in content.split("\n\n"):
+        if not block.strip():
+            continue
+        has_processor = False
+        block_flags: set[str] = set()
+        for line in block.splitlines():
+            key = line.split(":", 1)[0].strip().lower()
+            if key == "processor":
+                has_processor = True
+            elif line.startswith(("flags", "Features")):
+                parts = line.split(":", 1)
+                if len(parts) == 2:
+                    block_flags.update(parts[1].strip().split())
+        if not has_processor:
+            continue
+        if not block_flags:
+            return set()
+        core_flags.append(block_flags)
 
     return set.intersection(*core_flags) if core_flags else set()
 
@@ -138,30 +159,33 @@ def can_host_execute_variant(variant: str, flags: set[str] | None = None) -> boo
     return False
 
 
-def detect_cpu_variant() -> str:
+def detect_cpu_variant(flags: set[str] | None = None) -> str:
     """Detect the optimal ZeroTTS GGML CPU variant for the current host processor.
+
+    Args:
+        flags: Optional pre-fetched host CPU feature flags; queries them if None.
 
     Returns:
         One of 'avx512', 'avx2', 'avx', 'sse4', 'arm_dotprod', or 'compat'.
     """
     machine = platform.machine().lower()
-    flags = get_host_cpu_flags()
+    cpu_flags = get_host_cpu_flags() if flags is None else flags
 
     if machine in ("aarch64", "arm64"):
-        if can_host_execute_variant(ZeroTtsVariant.ARM_DOTPROD, flags=flags):
+        if can_host_execute_variant(ZeroTtsVariant.ARM_DOTPROD, flags=cpu_flags):
             return ZeroTtsVariant.ARM_DOTPROD
         return ZeroTtsVariant.COMPAT
 
-    if can_host_execute_variant(ZeroTtsVariant.AVX512, flags=flags):
+    if can_host_execute_variant(ZeroTtsVariant.AVX512, flags=cpu_flags):
         return ZeroTtsVariant.AVX512
 
-    if can_host_execute_variant(ZeroTtsVariant.AVX2, flags=flags):
+    if can_host_execute_variant(ZeroTtsVariant.AVX2, flags=cpu_flags):
         return ZeroTtsVariant.AVX2
 
-    if can_host_execute_variant(ZeroTtsVariant.AVX, flags=flags):
+    if can_host_execute_variant(ZeroTtsVariant.AVX, flags=cpu_flags):
         return ZeroTtsVariant.AVX
 
-    if can_host_execute_variant(ZeroTtsVariant.SSE4, flags=flags):
+    if can_host_execute_variant(ZeroTtsVariant.SSE4, flags=cpu_flags):
         return ZeroTtsVariant.SSE4
 
     return ZeroTtsVariant.COMPAT

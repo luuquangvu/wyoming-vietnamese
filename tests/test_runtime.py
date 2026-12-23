@@ -557,6 +557,43 @@ async def test_run_server_starts_one_combined_service(
     )
 
 
+async def test_run_server_warns_before_model_initialization_on_weak_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Log the weak-hardware warning before loading either inference engine."""
+    server = FakeServer()
+    _patch_runtime(monkeypatch, tmp_path, [server])
+    monkeypatch.setattr(
+        "wyoming_vietnamese.__main__.create_inference_executor",
+        Mock(return_value=Mock()),
+    )
+    resources = DeviceResources(
+        8,
+        1180 * 1024**2,
+        2918 * 1024**2,
+        DeviceTier.AVERAGE,
+        "aarch64",
+        "compat",
+        True,
+    )
+    monkeypatch.setattr(
+        "wyoming_vietnamese.__main__.detect_device_resources",
+        Mock(return_value=resources),
+    )
+    stop_event = asyncio.Event()
+    stop_event.set()
+    with caplog.at_level(logging.DEBUG):
+        await run_server(_config(tmp_path), stop_event)
+    messages = caplog.messages
+    warning_index = next(i for i, message in enumerate(messages) if "Weak hardware" in message)
+    init_index = next(
+        i for i, message in enumerate(messages) if "Initializing Speech-to-Text" in message
+    )
+    assert warning_index < init_index
+
+
 def test_register_shutdown_signals() -> None:
     """Test _register_shutdown_signals attaches handlers to the event loop."""
     loop = Mock()
@@ -848,6 +885,9 @@ async def test_run_server_applies_resource_limits_to_selected_recent_voice(
         memory_bytes=1024**3,
         memory_capacity_bytes=1024**3,
         tier=DeviceTier.WEAK,
+        cpu_arch="x86_64",
+        cpu_variant="sse4",
+        cpu_weak=False,
     )
     monkeypatch.setattr(main_module, "detect_device_resources", Mock(return_value=resources))
     memory_caches: list[RealBoundedLruCache[bytes, bytes]] = []
@@ -1300,6 +1340,9 @@ async def test_run_server_with_strong_tier_loads_all_voices_eagerly(
         memory_bytes=16 * 1024**3,
         memory_capacity_bytes=16 * 1024**3,
         tier=DeviceTier.STRONG,
+        cpu_arch="x86_64",
+        cpu_variant="avx2",
+        cpu_weak=False,
     )
     monkeypatch.setattr(
         "wyoming_vietnamese.__main__.detect_device_resources", Mock(return_value=resources)

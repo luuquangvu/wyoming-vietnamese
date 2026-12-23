@@ -145,6 +145,13 @@ class ZeroTtsVariant(StrEnum):
     NATIVE = "native"
 
 
+ZEROTTS_EDGE_VARIANTS: frozenset[str] = frozenset(
+    {
+        ZeroTtsVariant.AVX,
+        ZeroTtsVariant.SSE4,
+        ZeroTtsVariant.COMPAT,
+    }
+)
 ZEROTTS_REPO_ID = "zeroweight-ai/ZeroTTS-GGUF"
 
 

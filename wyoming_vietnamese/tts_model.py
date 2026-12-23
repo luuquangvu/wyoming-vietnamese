@@ -18,6 +18,7 @@ from typing import Literal, overload
 from .const import (
     DEFAULT_TTS_ENGINE,
     DEFAULT_ZEROTTS_AUTO,
+    ZEROTTS_EDGE_VARIANTS,
     ZEROTTS_REPO_ID,
     NghiTtsFile,
     TtsEngine,
@@ -33,14 +34,6 @@ _NGHITTS_COMMON_CONFIG_SHA256 = "971f57f8d504223fee5b40d664f503cf769baf7db21f7d2
 _NGHITTS_SOUTH_CONFIG_SHA256 = "77c49591a8786c1842e06c328360cb5ccd6aa8b57322b2373e19c69f81452a0a"
 
 DEFAULT_NGHITTS_VOICE_ID = "ngoc-huyen-moi"
-
-ZEROTTS_EDGE_VARIANTS: frozenset[str] = frozenset(
-    {
-        ZeroTtsVariant.AVX,
-        ZeroTtsVariant.SSE4,
-        ZeroTtsVariant.COMPAT,
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
