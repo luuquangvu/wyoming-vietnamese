@@ -148,9 +148,13 @@ def test_host_available_memory_handles_probe_failure(monkeypatch: pytest.MonkeyP
 
 def test_device_resource_policy_scales_voice_and_cache_limits() -> None:
     """Scale voice warmup by device tier and cache limits by memory tier."""
-    weak = DeviceResources(2, 1024**3, 1024**3, DeviceTier.WEAK)
-    average = DeviceResources(4, 3 * 1024**3, 4 * 1024**3, DeviceTier.AVERAGE)
-    strong = DeviceResources(8, 8 * 1024**3, 16 * 1024**3, DeviceTier.STRONG)
+    weak = DeviceResources(2, 1024**3, 1024**3, DeviceTier.WEAK, "x86_64", "sse4", False)
+    average = DeviceResources(
+        4, 3 * 1024**3, 4 * 1024**3, DeviceTier.AVERAGE, "x86_64", "sse4", False
+    )
+    strong = DeviceResources(
+        8, 8 * 1024**3, 16 * 1024**3, DeviceTier.STRONG, "x86_64", "avx2", False
+    )
 
     assert weak.max_tts_voices == 1
     assert weak.ram_cache_limits() == (64, 16 * 1024**2, 2 * 1024**2)
@@ -192,39 +196,58 @@ def test_minimum_startup_memory_includes_engine_estimate_and_reserve(
     )
 
 
-def test_startup_memory_warning_includes_available_memory_and_reserve(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    ("cpu_arch", "cpu_variant", "expected"),
+    [
+        ("aarch64", "compat", True),
+        ("arm64", "compat", True),
+        (" AARCH64 ", " COMPAT ", True),
+        ("aarch64", "arm_dotprod", False),
+        ("armv7l", "compat", True),
+        ("x86_64", "sse4", False),
+        ("x86_64", "avx2", False),
+        ("x86_64", "compat", True),
+        ("x86_64", "unknown", False),
+        ("x86_64", "", False),
+        ("aarch64", "unknown", False),
+    ],
+)
+def test_is_weak_cpu(
+    cpu_arch: str,
+    cpu_variant: str,
+    expected: bool,
 ) -> None:
-    """Warn without blocking when an engine estimate plus reserve will not fit."""
-    required_bytes = resources.minimum_startup_memory_bytes(
-        "zerotts",
-        1,
-        4 * 1024**3,
-        64 * 1024**2,
-    )
-    resources.warn_if_low_startup_memory(
-        "zerotts",
-        1,
-        required_bytes - 1,
-        4 * 1024**3,
-        64 * 1024**2,
-    )
-    assert "Low available RAM for zerotts" in caplog.text
-    assert "ram_cache_max_mb=64" in caplog.text
-    assert "continuing startup" in caplog.text
+    """Classify confirmed weak ISA capabilities while leaving unknown probes unclassified."""
+    assert resources._is_weak_cpu(cpu_arch, cpu_variant) is expected
 
 
-def test_startup_memory_warning_skips_when_available_ram_is_unknown(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    ("tts_engine", "cpu_variant", "expected"),
+    [
+        ("zerotts", "compat", True),
+        ("zerotts", " SSE4 ", True),
+        ("zerotts", "avx", True),
+        ("zerotts", "unknown", True),
+        ("zerotts", "", True),
+        ("zerotts", "avx2", False),
+        ("zerotts", "arm_dotprod", False),
+        ("nghitts", "compat", False),
+    ],
+)
+def test_engine_cpu_risk(
+    tts_engine: str,
+    cpu_variant: str,
+    expected: bool,
 ) -> None:
-    """Report that the check was skipped when no platform RAM reading is available."""
-    resources.warn_if_low_startup_memory("nghitts", 1, None, 2 * 1024**3, 16 * 1024**2)
-    assert "skipping the startup memory check" in caplog.text
+    """Flag ZeroTTS on edge/unknown CPU variants without penalizing NghiTTS."""
+    assert resources._engine_cpu_risk(tts_engine, cpu_variant) is expected
 
 
 def test_four_core_device_with_sixteen_gib_ram_uses_strong_policy() -> None:
     """CPU count does not lower resident voice or cache capacity when RAM is ample."""
-    device = DeviceResources(4, 16 * 1024**3, 16 * 1024**3, DeviceTier.STRONG)
+    device = DeviceResources(
+        4, 16 * 1024**3, 16 * 1024**3, DeviceTier.STRONG, "x86_64", "sse4", False
+    )
 
     assert device.max_tts_voices is None
     assert device.ram_cache_limits() == (2_048, 512 * 1024**2, 8 * 1024**2)
@@ -239,8 +262,344 @@ def test_detect_device_resources_logs_profile(
     monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 8 * 1024**3)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
+    monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(resources, "get_host_cpu_flags", lambda: {"avx2"})
+    monkeypatch.setattr(resources, "detect_cpu_variant", lambda _flags: "avx2")
     with caplog.at_level("INFO", logger=resources.__name__):
         detected = resources.detect_device_resources()
-    assert detected == DeviceResources(8, 8 * 1024**3, 16 * 1024**3, DeviceTier.STRONG)
+    assert detected == DeviceResources(
+        8,
+        8 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "avx2",
+        False,
+    )
     assert "tier=strong" in caplog.text
     assert "memory_tier=strong" in caplog.text
+    assert "cpu_arch=x86_64" in caplog.text
+    assert "cpu_variant=avx2" in caplog.text
+    assert "cpu_weak=False" in caplog.text
+
+
+def test_detect_device_resources_marks_weak_arm_as_weak(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Detect an Amlogic S912-like AArch64 host without DotProd as weak CPU."""
+    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_memory_bytes", lambda: 1180 * 1024**2)
+    monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 2918 * 1024**2)
+    monkeypatch.setattr(resources.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(resources, "get_host_cpu_flags", lambda: {"asimd"})
+    monkeypatch.setattr(resources, "detect_cpu_variant", lambda _flags: "compat")
+    with caplog.at_level("INFO", logger=resources.__name__):
+        detected = resources.detect_device_resources()
+    assert detected.tier is DeviceTier.AVERAGE
+    assert detected.cpu_weak is True
+    assert detected.cpu_arch == "aarch64"
+    assert detected.cpu_variant == "compat"
+    assert "memory_tier=average" in caplog.text
+    assert "cpu_weak=True" in caplog.text
+
+
+def test_detect_device_resources_keeps_capacity_tier_when_available_memory_is_low(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep persistent cache/voice policy stable even under transient memory pressure."""
+    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_memory_bytes", lambda: 1024**3)
+    monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
+    monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(resources, "get_host_cpu_flags", lambda: {"avx2"})
+    monkeypatch.setattr(resources, "detect_cpu_variant", lambda _flags: "avx2")
+    detected = resources.detect_device_resources()
+    assert detected.tier is DeviceTier.STRONG
+    assert detected.cpu_weak is False
+
+
+def test_detect_device_resources_without_available_memory_keeps_capacity_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Fall back to capacity tier and log unknown when available RAM is unreadable."""
+    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_memory_bytes", lambda: None)
+    monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 4 * 1024**3)
+    monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(resources, "get_host_cpu_flags", lambda: {"sse4_1", "sse4_2", "popcnt"})
+    monkeypatch.setattr(resources, "detect_cpu_variant", lambda _flags: "sse4")
+    with caplog.at_level("INFO", logger=resources.__name__):
+        detected = resources.detect_device_resources()
+    assert detected.tier is DeviceTier.AVERAGE
+    assert detected.memory_bytes is None
+    assert "available_memory_mb=unknown" in caplog.text
+
+
+def test_detect_device_resources_treats_unavailable_cpu_flags_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Do not mark a Windows or FreeBSD host as weak when CPU flags cannot be probed."""
+    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_memory_bytes", lambda: 8 * 1024**3)
+    monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
+    monkeypatch.setattr(resources.platform, "machine", lambda: "amd64")
+    monkeypatch.setattr(resources, "get_host_cpu_flags", lambda: set())
+    monkeypatch.setattr(
+        resources,
+        "detect_cpu_variant",
+        lambda: pytest.fail("variant should not be probed without CPU flags"),
+    )
+    with caplog.at_level("INFO", logger=resources.__name__):
+        detected = resources.detect_device_resources()
+    assert detected == DeviceResources(
+        8,
+        8 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "amd64",
+        "unknown",
+        False,
+    )
+    assert "cpu_variant=unknown" in caplog.text
+    assert "cpu_weak=False" in caplog.text
+
+
+def test_warn_if_weak_device_skips_strong_hardware(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Stay quiet when CPU capability, RAM capacity, and free memory are adequate."""
+    device = DeviceResources(
+        8,
+        8 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "avx2",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(device, "nghitts", 1, 8, 64 * 1024**2)
+    assert "Weak hardware detected" not in caplog.text
+    assert "Engine/CPU compatibility warning" not in caplog.text
+
+
+def test_warn_if_weak_device_skips_documented_pi4_default_config(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Avoid a crash warning for Pi 4 with ample RAM and the documented light engine."""
+    device = DeviceResources(
+        4,
+        3584 * 1024**2,
+        4 * 1024**3,
+        DeviceTier.AVERAGE,
+        "arm64",
+        "compat",
+        True,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "nghitts",
+            1,
+            4,
+            64 * 1024**2,
+            stt_engine="zipformer",
+        )
+    assert not caplog.records
+
+
+def test_warn_if_weak_device_reports_s912_weak_arm_and_guidance(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warn before model loading when an S912-like weak device risks silent crashes."""
+    device = DeviceResources(
+        8,
+        1180 * 1024**2,
+        2918 * 1024**2,
+        DeviceTier.AVERAGE,
+        "aarch64",
+        "compat",
+        True,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "nghitts",
+            1,
+            8,
+            64 * 1024**2,
+            stt_engine="zipformer",
+        )
+    assert (
+        "Weak hardware detected (weak CPU, low memory headroom, "
+        "high CPU_THREADS=8 on weak CPU)" in caplog.text
+    )
+    assert "memory_tier=average" in caplog.text
+    assert "cpu_arch=aarch64" in caplog.text
+    assert "cpu_variant=compat" in caplog.text
+    assert "cpu_threads=8" in caplog.text
+    assert "stt_engine=zipformer" in caplog.text
+    assert "estimated_tts_minimum_mb=876" in caplog.text
+    assert "without a Python traceback" in caplog.text
+    assert "reduce CPU_THREADS (currently 8; try 2)" in caplog.text
+    assert "move the service to stronger hardware if problems persist" in caplog.text
+
+
+def test_warn_if_weak_device_reports_low_available_memory_without_thread_advice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warn on low memory without blaming threads on a strong CPU."""
+    device = DeviceResources(
+        8,
+        512 * 1024**2,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "avx2",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(device, "nghitts", 1, 8, 64 * 1024**2)
+    assert "Weak hardware detected (low available RAM)" in caplog.text
+    assert "stt_engine=unknown" in caplog.text
+    assert "reduce CPU_THREADS" not in caplog.text
+    assert "reduce voice/cache/audio load or free memory" in caplog.text
+    assert "without a Python traceback" in caplog.text
+
+
+def test_warn_if_weak_device_reports_unknown_memory_separately(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Describe unknown available RAM accurately instead of reporting low memory."""
+    device = DeviceResources(
+        8,
+        None,
+        4 * 1024**3,
+        DeviceTier.AVERAGE,
+        "x86_64",
+        "sse4",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(device, "nghitts", 1, 4, 64 * 1024**2)
+    assert "Weak hardware detected (available RAM unknown)" in caplog.text
+    assert "low available RAM" not in caplog.text
+    assert "available_memory_mb=unknown" in caplog.text
+    assert "Available RAM could not be determined" in caplog.text
+    assert "reduce CPU_THREADS" not in caplog.text
+    assert "verify available memory" in caplog.text
+
+
+def test_warn_if_weak_device_reports_zero_tts_engine_cpu_mismatch(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warn when ZeroTTS selects an edge CPU variant even on a RAM-rich host."""
+    device = DeviceResources(
+        4,
+        9 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "sse4",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "zerotts",
+            2,
+            4,
+            64 * 1024**2,
+            stt_engine="gipformer",
+        )
+    assert (
+        "Engine/CPU compatibility warning (zerotts on edge/unknown CPU variant sse4)" in caplog.text
+    )
+    assert "Inference may run slower than real time" in caplog.text
+    assert "without a Python traceback" not in caplog.text
+    assert "reduce CPU_THREADS (currently 4; try 2)" in caplog.text
+    assert "use a lighter TTS engine/model" in caplog.text
+
+
+def test_warn_if_weak_device_reports_low_total_memory_with_cache_disabled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Handle a weak-memory host without cache and with already-low threads."""
+    device = DeviceResources(
+        4,
+        1536 * 1024**2,
+        1536 * 1024**2,
+        DeviceTier.WEAK,
+        "x86_64",
+        "sse4",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(device, "nghitts", 1, 2, 0)
+    assert "Weak hardware detected (low total memory, low memory headroom)" in caplog.text
+    assert "ram_cache_max_mb=0" in caplog.text
+    assert "reduce CPU_THREADS" not in caplog.text
+    assert "reduce voice/cache/audio load or free memory" in caplog.text
+    assert "without a Python traceback" in caplog.text
+
+
+def test_warn_if_weak_device_reports_low_memory_headroom_on_strong_host(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warn about tight headroom without claiming the hardware itself is weak."""
+    device = DeviceResources(
+        8,
+        1900 * 1024**2,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "avx2",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(device, "nghitts", 1, 8, 64 * 1024**2)
+    assert "Low memory headroom detected (low memory headroom)" in caplog.text
+    assert "Weak hardware detected" not in caplog.text
+    assert "without a Python traceback" not in caplog.text
+    assert "move the service to stronger hardware" not in caplog.text
+    assert "reduce CPU_THREADS" not in caplog.text
+    assert "reduce voice/cache/audio load or free memory" in caplog.text
+
+
+def test_warn_if_weak_device_reports_limited_cpu_count(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warn when only two CPUs are available even without weak ISA flags."""
+    device = DeviceResources(
+        2,
+        8 * 1024**3,
+        16 * 1024**3,
+        DeviceTier.STRONG,
+        "x86_64",
+        "avx2",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(device, "nghitts", 1, 2, 64 * 1024**2)
+    assert "Weak hardware detected (2 or fewer available CPUs)" in caplog.text
+    assert "Inference may run slower than real time" in caplog.text
+    assert "monitor inference latency and memory use" in caplog.text
+
+
+def test_warn_if_weak_device_handles_unknown_metadata(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warn with unknown markers when CPU architecture and memory cannot be read."""
+    device = DeviceResources(4, None, None, DeviceTier.WEAK, "", "unknown", False)
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(device, "nghitts", 1, 4, 0)
+    assert "Weak hardware detected (total RAM unknown, available RAM unknown)" in caplog.text
+    assert "low total memory" not in caplog.text
+    assert "without a Python traceback" not in caplog.text
+    assert "cpu_arch=unknown" in caplog.text
+    assert "cpu_variant=unknown" in caplog.text
+    assert "available_memory_mb=unknown" in caplog.text
+    assert "memory_capacity_mb=unknown" in caplog.text

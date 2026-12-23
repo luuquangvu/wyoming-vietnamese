@@ -42,7 +42,7 @@ from .cpu import resolve_cpu_threads
 from .download import ModelDownloadResult, download_models
 from .inference import create_inference_executor
 from .protocol import ByteBudget, ConnectionLimiter
-from .resources import DeviceResources, detect_device_resources, warn_if_low_startup_memory
+from .resources import DeviceResources, detect_device_resources, warn_if_weak_device
 from .stt import SherpaSTTEventHandler, STTRecognizer, get_stt_info, initialize_stt, warm_up_stt
 from .stt_model import SttModelSpec, get_stt_model
 from .tts import (
@@ -747,12 +747,14 @@ async def run_server(
         server_config.tts_engine,
         resources.max_tts_voices,
     )
-    warn_if_low_startup_memory(
+    cache_ram_bytes = memory_cache_limits[1] if server_config.tts_cache_enabled else 0
+    warn_if_weak_device(
+        resources,
         server_config.tts_engine,
         len(active_voices),
-        resources.memory_bytes,
-        resources.memory_capacity_bytes,
-        memory_cache_limits[1] if server_config.tts_cache_enabled else 0,
+        cpu_threads,
+        cache_ram_bytes,
+        stt_engine=server_config.stt_engine,
     )
     _log_selected_voices(active_voices, server_config.tts_voices, str(resources.tier))
     _LOGGER.info("Starting Wyoming Vietnamese server initialization")

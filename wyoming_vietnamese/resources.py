@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import platform
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -12,8 +13,8 @@ from types import MappingProxyType
 
 import psutil
 
-from .const import TtsEngine
-from .cpu import available_cpu_count
+from .const import ZEROTTS_EDGE_VARIANTS, TtsEngine, ZeroTtsVariant
+from .cpu import available_cpu_count, detect_cpu_variant, get_host_cpu_flags
 
 _LOGGER = logging.getLogger(__name__)
 _GIB = 1024**3
@@ -94,12 +95,15 @@ DEVICE_POLICIES: Mapping[DeviceTier, DevicePolicy] = MappingProxyType(
 
 @dataclass(frozen=True, slots=True)
 class DeviceResources:
-    """Detected CPU and memory capacity available to this process."""
+    """Detected CPU, memory, and runtime capability classification."""
 
     cpu_count: int
     memory_bytes: int | None
     memory_capacity_bytes: int | None
     tier: DeviceTier
+    cpu_arch: str
+    cpu_variant: str
+    cpu_weak: bool
 
     @property
     def max_tts_voices(self) -> int | None:
@@ -281,13 +285,22 @@ def memory_capacity_bytes() -> int | None:
     return min(candidates, default=None)
 
 
+_EDGE_ZEROTTS_VARIANTS: frozenset[str] = frozenset(
+    str(variant).lower() for variant in ZEROTTS_EDGE_VARIANTS
+)
+_WEAK_CPU_HIGH_THREAD_THRESHOLD = 4
+
+
 def minimum_startup_memory_bytes(
     tts_engine: str,
     voice_count: int,
     device_memory_bytes: int | None,
     ram_cache_bytes: int,
 ) -> int:
-    """Return engine, full RAM-cache, and system-reserve memory estimates."""
+    """Return the TTS engine, RAM-cache, and system-reserve estimate.
+
+    STT model memory is intentionally not included in this estimate.
+    """
     if voice_count < 1:
         raise ValueError("voice_count must be at least one")
     if ram_cache_bytes < 0:
@@ -307,38 +320,174 @@ def minimum_startup_memory_bytes(
     )
 
 
-def warn_if_low_startup_memory(
+def _format_mebibytes(value: int | None) -> str:
+    """Format a byte count as whole MiB, or ``unknown`` when unavailable."""
+    return f"{value / _MIB:.0f}" if value is not None else "unknown"
+
+
+def _is_weak_cpu(cpu_arch: str, cpu_variant: str) -> bool:
+    """Return whether CPU capability is confirmed weak; unknown probes are not weak."""
+    normalized_arch = cpu_arch.strip().lower()
+    normalized_variant = cpu_variant.strip().lower()
+    if normalized_variant in {"", "unknown"}:
+        return False
+    if normalized_arch in {"aarch64", "arm64"}:
+        return normalized_variant != ZeroTtsVariant.ARM_DOTPROD.value
+    if normalized_arch.startswith("arm"):
+        return True
+    return normalized_variant == ZeroTtsVariant.COMPAT.value
+
+
+def _engine_cpu_risk(tts_engine: str, cpu_variant: str) -> bool:
+    """Return whether the selected TTS engine is likely slow on detected CPU."""
+    if tts_engine != TtsEngine.ZEROTTS:
+        return False
+    normalized_variant = cpu_variant.strip().lower()
+    return normalized_variant in _EDGE_ZEROTTS_VARIANTS or normalized_variant in {"", "unknown"}
+
+
+def warn_if_weak_device(
+    resources: DeviceResources,
     tts_engine: str,
     voice_count: int,
-    available_bytes: int | None,
-    device_memory_bytes: int | None,
+    cpu_threads: int,
     ram_cache_bytes: int,
+    *,
+    stt_engine: str = "unknown",
 ) -> None:
-    """Warn when available RAM is below engine, cache, and shared-service estimates."""
-    if available_bytes is None:
-        _LOGGER.warning("Could not determine available RAM; skipping the startup memory check")
-        return
-
+    """Warn early when hardware, memory headroom, or engine fit risks trouble."""
     required_bytes = minimum_startup_memory_bytes(
         tts_engine,
         voice_count,
-        device_memory_bytes,
+        resources.memory_capacity_bytes,
         ram_cache_bytes,
     )
-    reserve_tier = _classify(device_memory_bytes)
-    reserve_bytes = DEVICE_POLICIES[reserve_tier].minimum_system_reserve_bytes
-    if available_bytes < required_bytes:
-        _LOGGER.warning(
-            "Low available RAM for %s: available_mb=%.0f estimated_minimum_mb=%.0f "
-            "(engine_mb=%.0f ram_cache_max_mb=%.0f system_reserve_mb=%.0f); "
-            "continuing startup",
-            tts_engine,
-            available_bytes / _MIB,
-            required_bytes / _MIB,
-            (required_bytes - ram_cache_bytes - reserve_bytes) / _MIB,
-            ram_cache_bytes / _MIB,
-            reserve_bytes / _MIB,
+    available_bytes = resources.memory_bytes
+    if available_bytes is None:
+        memory_unknown = True
+        low_memory = False
+        low_headroom = False
+    else:
+        memory_unknown = False
+        low_memory = available_bytes < required_bytes
+        low_headroom = _classify(available_bytes) == DeviceTier.WEAK
+    memory_pressure = low_memory or low_headroom
+    memory_capacity_unknown = resources.memory_capacity_bytes is None
+    memory_tier_weak = resources.tier == DeviceTier.WEAK
+    confirmed_low_total_memory = memory_tier_weak and not memory_capacity_unknown
+    cpu_limited = resources.cpu_count <= 2
+    engine_risk = _engine_cpu_risk(tts_engine, resources.cpu_variant)
+    weak_cpu_high_threads = resources.cpu_weak and cpu_threads > _WEAK_CPU_HIGH_THREAD_THRESHOLD
+    if not (
+        memory_capacity_unknown
+        or memory_tier_weak
+        or memory_pressure
+        or memory_unknown
+        or cpu_limited
+        or engine_risk
+        or weak_cpu_high_threads
+    ):
+        return
+
+    reasons: list[str] = []
+    if resources.cpu_weak:
+        reasons.append("weak CPU")
+    if cpu_limited:
+        reasons.append("2 or fewer available CPUs")
+    if memory_capacity_unknown:
+        reasons.append("total RAM unknown")
+    elif memory_tier_weak:
+        reasons.append("low total memory")
+    if memory_unknown:
+        reasons.append("available RAM unknown")
+    elif low_memory:
+        reasons.append("low available RAM")
+    elif low_headroom:
+        reasons.append("low memory headroom")
+    if engine_risk:
+        reasons.append(
+            f"{tts_engine} on edge/unknown CPU variant {resources.cpu_variant or 'unknown'}"
         )
+    if weak_cpu_high_threads:
+        reasons.append(f"high CPU_THREADS={cpu_threads} on weak CPU")
+
+    critical_risk = (
+        confirmed_low_total_memory
+        or low_memory
+        or weak_cpu_high_threads
+        or (engine_risk and (resources.cpu_weak or cpu_limited))
+    )
+    risk_sentences: list[str] = []
+    if critical_risk:
+        risk_sentences.append(
+            "Heavy inference may run slower than real time or exhaust memory; the process or "
+            "device may freeze or be killed without a Python traceback."
+        )
+    elif resources.cpu_weak or cpu_limited or engine_risk:
+        risk_sentences.append("Inference may run slower than real time on this hardware or engine.")
+    if low_headroom and not critical_risk:
+        risk_sentences.append(
+            "Available memory headroom is low; heavy inference may exhaust memory or "
+            "cause swapping."
+        )
+    if memory_capacity_unknown:
+        risk_sentences.append(
+            "Total RAM could not be determined; memory limits use conservative defaults."
+        )
+    if memory_unknown:
+        risk_sentences.append(
+            "Available RAM could not be determined, so startup memory headroom is unknown."
+        )
+    risk = " ".join(risk_sentences)
+
+    actions: list[str] = []
+    cpu_pressure = resources.cpu_weak or cpu_limited or engine_risk
+    if cpu_threads > 2 and cpu_pressure:
+        actions.append(f"reduce CPU_THREADS (currently {cpu_threads}; try 2)")
+    if confirmed_low_total_memory or memory_pressure:
+        actions.append("reduce voice/cache/audio load or free memory")
+    if memory_unknown:
+        actions.append("verify available memory")
+    if engine_risk:
+        actions.append("use a lighter TTS engine/model")
+    if critical_risk:
+        actions.append("move the service to stronger hardware if problems persist")
+    if not actions:
+        actions.append("monitor inference latency and memory use")
+    guidance = "; ".join(actions)
+
+    weak_hardware = (
+        memory_tier_weak or low_memory or memory_unknown or cpu_limited or resources.cpu_weak
+    )
+    if weak_hardware:
+        prefix = "Weak hardware detected"
+    elif low_headroom:
+        prefix = "Low memory headroom detected"
+    else:
+        prefix = "Engine/CPU compatibility warning"
+    _LOGGER.warning(
+        "%s (%s): memory_tier=%s cpu_count=%d cpu_arch=%s cpu_variant=%s cpu_weak=%s "
+        "cpu_threads=%d available_memory_mb=%s memory_capacity_mb=%s "
+        "stt_engine=%s tts_engine=%s voices=%d estimated_tts_minimum_mb=%.0f "
+        "ram_cache_max_mb=%.0f. %s %s",
+        prefix,
+        ", ".join(reasons),
+        resources.tier,
+        resources.cpu_count,
+        resources.cpu_arch or "unknown",
+        resources.cpu_variant or "unknown",
+        resources.cpu_weak,
+        cpu_threads,
+        _format_mebibytes(available_bytes),
+        _format_mebibytes(resources.memory_capacity_bytes),
+        stt_engine,
+        tts_engine,
+        voice_count,
+        required_bytes / _MIB,
+        ram_cache_bytes / _MIB,
+        risk,
+        guidance,
+    )
 
 
 def _classify(memory_bytes: int | None) -> DeviceTier:
@@ -357,13 +506,28 @@ def detect_device_resources() -> DeviceResources:
     cpu_count = available_cpu_count()
     memory_bytes = available_memory_bytes()
     capacity_bytes = memory_capacity_bytes()
+    cpu_arch = platform.machine().strip().lower()
+    cpu_flags = get_host_cpu_flags()
+    cpu_variant = str(detect_cpu_variant(cpu_flags)) if cpu_flags else "unknown"
+    cpu_weak = _is_weak_cpu(cpu_arch, cpu_variant)
     tier = _classify(capacity_bytes)
     _LOGGER.info(
-        "Detected device resources: memory_tier=%s cpu_count=%d available_memory_mb=%s "
-        "memory_capacity_mb=%s",
+        "Detected device resources: memory_tier=%s cpu_count=%d cpu_arch=%s "
+        "cpu_variant=%s cpu_weak=%s available_memory_mb=%s memory_capacity_mb=%s",
         tier,
         cpu_count,
-        f"{memory_bytes / (1024 * 1024):.0f}" if memory_bytes is not None else "unknown",
-        f"{capacity_bytes / (1024 * 1024):.0f}" if capacity_bytes is not None else "unknown",
+        cpu_arch or "unknown",
+        cpu_variant or "unknown",
+        cpu_weak,
+        _format_mebibytes(memory_bytes),
+        _format_mebibytes(capacity_bytes),
     )
-    return DeviceResources(cpu_count, memory_bytes, capacity_bytes, tier)
+    return DeviceResources(
+        cpu_count,
+        memory_bytes,
+        capacity_bytes,
+        tier,
+        cpu_arch,
+        cpu_variant,
+        cpu_weak,
+    )

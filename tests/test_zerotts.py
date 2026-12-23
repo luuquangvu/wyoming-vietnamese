@@ -3269,6 +3269,62 @@ def test_get_proc_cpu_flags_heterogeneous_cores(tmp_path: Path) -> None:
         assert "avx512f" not in flags
 
 
+def test_get_proc_cpu_flags_rejects_missing_feature_blocks(tmp_path: Path) -> None:
+    """Treat a processor block without flags or Features as an unknown probe."""
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text(
+        "processor : 0\nflags : fpu avx2 avx512f fma\n\nprocessor : 1\nmodel name : unknown\n"
+    )
+    with patch("wyoming_vietnamese.cpu.Path") as mock_path:
+        mock_path.return_value = cpuinfo
+        assert get_host_cpu_flags() == set()
+
+
+def test_get_proc_cpu_flags_ignores_blank_blocks(tmp_path: Path) -> None:
+    """Ignore trailing blank blocks while parsing valid /proc/cpuinfo content."""
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text("processor : 0\nflags : fpu avx2 fma\n\n")
+    with patch("wyoming_vietnamese.cpu.Path") as mock_path:
+        mock_path.return_value = cpuinfo
+        flags = get_host_cpu_flags()
+        assert "avx2" in flags
+        assert "fma" in flags
+
+
+def test_get_proc_cpu_flags_ignores_trailing_metadata_block(tmp_path: Path) -> None:
+    """Preserve processor flags when ARM board metadata trails /proc/cpuinfo."""
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text(
+        "processor : 0\nFeatures : fp asimd evtstrm\n\n"
+        "Hardware : Amlogic S912\nRevision : 0000\nSerial : 1234\n"
+    )
+    with patch("wyoming_vietnamese.cpu.Path") as mock_path:
+        mock_path.return_value = cpuinfo
+        flags = get_host_cpu_flags()
+        assert "asimd" in flags
+        assert "evtstrm" in flags
+
+
+def test_get_proc_cpu_flags_returns_unknown_on_read_error() -> None:
+    """Return an empty flag set if /proc/cpuinfo cannot be read."""
+    unreadable = Mock(is_file=Mock(return_value=True))
+    unreadable.read_text.side_effect = OSError("permission denied")
+    with patch("wyoming_vietnamese.cpu.Path", return_value=unreadable):
+        assert get_host_cpu_flags() == set()
+
+
+def test_detect_cpu_variant_uses_prefetched_flags() -> None:
+    """Avoid re-reading host flags when the caller already probed them."""
+    with (
+        patch("wyoming_vietnamese.cpu.platform.machine", return_value="x86_64"),
+        patch(
+            "wyoming_vietnamese.cpu.get_host_cpu_flags",
+            side_effect=AssertionError("must use prefetched flags"),
+        ),
+    ):
+        assert detect_cpu_variant({"sse4_1", "sse4_2", "popcnt"}) == ZeroTtsVariant.SSE4
+
+
 def test_get_proc_cpu_flags_darwin_sysctl() -> None:
     """Test get_host_cpu_flags queries sysctl on macOS when /proc/cpuinfo is missing."""
     with (
@@ -3332,6 +3388,37 @@ def test_get_proc_cpu_flags_darwin_arm64_sysctl_no_dotprod() -> None:
         assert "asimddp" not in flags
         assert not can_host_execute_variant(ZeroTtsVariant.ARM_DOTPROD, flags=flags)
         assert detect_cpu_variant() == ZeroTtsVariant.COMPAT
+
+
+def test_get_proc_cpu_flags_darwin_arm64_probe_failure_is_unknown() -> None:
+    """Treat a failed macOS ARM sysctl probe as unknown instead of confirmed compat."""
+    with (
+        patch("wyoming_vietnamese.cpu.Path.is_file", return_value=False),
+        patch("wyoming_vietnamese.cpu.platform.system", return_value="Darwin"),
+        patch("wyoming_vietnamese.cpu.platform.machine", return_value="arm64"),
+        patch(
+            "wyoming_vietnamese.cpu.subprocess.run",
+            return_value=Mock(returncode=1, stdout=""),
+        ),
+    ):
+        assert get_host_cpu_flags() == set()
+    with (
+        patch("wyoming_vietnamese.cpu.Path.is_file", return_value=False),
+        patch("wyoming_vietnamese.cpu.platform.system", return_value="Darwin"),
+        patch("wyoming_vietnamese.cpu.platform.machine", return_value="arm64"),
+        patch("wyoming_vietnamese.cpu.subprocess.run", side_effect=OSError("sysctl unavailable")),
+    ):
+        assert get_host_cpu_flags() == set()
+    with (
+        patch("wyoming_vietnamese.cpu.Path.is_file", return_value=False),
+        patch("wyoming_vietnamese.cpu.platform.system", return_value="Darwin"),
+        patch("wyoming_vietnamese.cpu.platform.machine", return_value="arm64"),
+        patch(
+            "wyoming_vietnamese.cpu.subprocess.run",
+            return_value=Mock(returncode=0, stdout="unexpected\n"),
+        ),
+    ):
+        assert get_host_cpu_flags() == set()
 
 
 @pytest.mark.parametrize("with_env", [False, True])
@@ -4575,7 +4662,7 @@ def test_get_sse4_helpers_compiler_support_branches() -> None:
 
 
 def test_get_darwin_cpu_flags_timeout() -> None:
-    """Test get_darwin_cpu_flags suppresses subprocess.TimeoutExpired gracefully."""
+    """Test get_darwin_cpu_flags returns unknown flags when sysctl times out."""
     from wyoming_vietnamese.cpu import get_darwin_cpu_flags
 
     with (
@@ -4586,7 +4673,7 @@ def test_get_darwin_cpu_flags_timeout() -> None:
             side_effect=subprocess.TimeoutExpired(cmd=["sysctl"], timeout=5.0),
         ),
     ):
-        assert get_darwin_cpu_flags() == {"asimd"}
+        assert get_darwin_cpu_flags() == set()
 
     with (
         patch("wyoming_vietnamese.cpu.platform.system", return_value="Darwin"),
