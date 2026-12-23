@@ -14,7 +14,12 @@ from types import MappingProxyType
 import psutil
 
 from .const import ZEROTTS_EDGE_VARIANTS, TtsEngine, ZeroTtsVariant
-from .cpu import available_cpu_count, detect_cpu_variant, get_host_cpu_flags
+from .cpu import (
+    available_cpu_count,
+    available_physical_cpu_count,
+    detect_cpu_variant,
+    get_host_cpu_flags,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _GIB = 1024**3
@@ -530,7 +535,7 @@ def _classify(memory_bytes: int | None) -> DeviceTier:
 def detect_device_resources() -> DeviceResources:
     """Inspect process-visible CPU and RAM and log the resulting resource tier."""
     cpu_count = available_cpu_count()
-    physical_cpu_count = available_cpu_count(only_physical_cores=True)
+    physical_cpu_count = available_physical_cpu_count()
     memory_bytes = available_memory_bytes()
     capacity_bytes = memory_capacity_bytes()
     cpu_arch = platform.machine().strip().lower()
@@ -539,12 +544,12 @@ def detect_device_resources() -> DeviceResources:
     cpu_weak = _is_weak_cpu(cpu_arch, cpu_variant)
     tier = _classify(capacity_bytes)
     _LOGGER.info(
-        "Detected device resources: memory_tier=%s cpu_count=%d physical_cpu_count=%d "
+        "Detected device resources: memory_tier=%s cpu_count=%d physical_cpu_count=%s "
         "cpu_arch=%s cpu_variant=%s cpu_weak=%s available_memory_mb=%s "
         "memory_capacity_mb=%s",
         tier,
         cpu_count,
-        physical_cpu_count,
+        physical_cpu_count if physical_cpu_count is not None else "unknown",
         cpu_arch or "unknown",
         cpu_variant or "unknown",
         cpu_weak,

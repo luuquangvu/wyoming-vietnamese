@@ -713,6 +713,19 @@ def _count_physical_cores(cpu_set: set[int] | None = None) -> int | None:
     return None
 
 
+def available_physical_cpu_count() -> int | None:
+    """Return the detected physical CPU core count available to this process.
+
+    Applies Linux process affinity when available. Returns None when the
+    platform-specific physical-core probe cannot determine a positive count.
+
+    Returns:
+        Physical core count (at least 1), or None when detection fails.
+    """
+    affinity_set = _cpu_count_affinity_set() if sys.platform == "linux" else None
+    return _count_physical_cores(affinity_set)
+
+
 def available_cpu_count(*, only_physical_cores: bool = False) -> int:
     """Return the real number of CPUs available to the current process.
 
@@ -749,11 +762,8 @@ def available_cpu_count(*, only_physical_cores: bool = False) -> int:
     if cpu_count_cgroup is not None:
         candidates.append(cpu_count_cgroup)
 
-    if only_physical_cores:
-        affinity_set = _cpu_count_affinity_set() if sys.platform == "linux" else None
-        physical_count = _count_physical_cores(affinity_set)
-        if physical_count is not None and physical_count >= 1:
-            candidates.append(physical_count)
+    if only_physical_cores and (physical_count := available_physical_cpu_count()) is not None:
+        candidates.append(physical_count)
 
     return max(1, min(candidates))
 

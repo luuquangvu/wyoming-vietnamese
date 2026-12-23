@@ -30,6 +30,7 @@ from wyoming_vietnamese.cpu import (
     _read_cgroup_v1_quota,
     _read_cgroup_v2_quota,
     available_cpu_count,
+    available_physical_cpu_count,
     resolve_cpu_threads,
 )
 
@@ -508,6 +509,37 @@ def test_available_cpu_count_physical_cores(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert available_cpu_count(only_physical_cores=False) == 16
     assert available_cpu_count(only_physical_cores=True) == 8
+
+
+def test_available_physical_cpu_count_preserves_probe_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report unknown physical cores without falling back to logical CPU counts."""
+    monkeypatch.setattr("wyoming_vietnamese.cpu._count_physical_cores", lambda _affinity: None)
+    logical_count = available_cpu_count()
+    assert available_physical_cpu_count() is None
+    assert available_cpu_count(only_physical_cores=True) == logical_count
+
+
+def test_available_physical_cpu_count_applies_linux_affinity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Filter physical core detection by process affinity on Linux."""
+    monkeypatch.setattr("wyoming_vietnamese.cpu.sys.platform", "linux")
+    monkeypatch.setattr("wyoming_vietnamese.cpu._cpu_count_affinity_set", lambda: {1, 2})
+    seen: list[set[int] | None] = []
+
+    def count_cores(cpu_set: set[int] | None = None) -> int:
+        seen.append(cpu_set)
+        return 2
+
+    monkeypatch.setattr("wyoming_vietnamese.cpu._count_physical_cores", count_cores)
+    assert available_physical_cpu_count() == 2
+    assert seen == [{1, 2}]
+
+    monkeypatch.setattr("wyoming_vietnamese.cpu.sys.platform", "darwin")
+    assert available_physical_cpu_count() == 2
+    assert seen == [{1, 2}, None]
 
 
 def test_resolve_cpu_threads_validation_and_capping(monkeypatch: pytest.MonkeyPatch) -> None:

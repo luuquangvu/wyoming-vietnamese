@@ -312,11 +312,8 @@ def test_detect_device_resources_logs_profile(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Combine CPU and memory probes and report their resource classification."""
-
-    def available_cpu_count(*, only_physical_cores: bool = False) -> int:
-        return 4 if only_physical_cores else 8
-
-    monkeypatch.setattr(resources, "available_cpu_count", available_cpu_count)
+    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_physical_cpu_count", lambda: 4)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 8 * 1024**3)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
@@ -343,12 +340,33 @@ def test_detect_device_resources_logs_profile(
     assert "cpu_weak=False" in caplog.text
 
 
+def test_detect_device_resources_logs_unknown_physical_core_count(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Report unknown physical core count without breaking resource logging."""
+    monkeypatch.setattr(resources, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(resources, "available_physical_cpu_count", lambda: None)
+    monkeypatch.setattr(resources, "available_memory_bytes", lambda: 8 * 1024**3)
+    monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
+    monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(resources, "get_host_cpu_flags", lambda: {"avx2"})
+    monkeypatch.setattr(resources, "detect_cpu_variant", lambda _flags: "avx2")
+    with caplog.at_level("INFO", logger=resources.__name__):
+        detected = resources.detect_device_resources()
+    assert detected.physical_cpu_count is None
+    assert "Detected device resources:" in caplog.text
+    assert "cpu_count=8" in caplog.text
+    assert "physical_cpu_count=unknown" in caplog.text
+
+
 def test_detect_device_resources_marks_weak_arm_as_weak(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Detect an Amlogic S912-like AArch64 host without DotProd as weak CPU."""
     monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
+    monkeypatch.setattr(resources, "available_physical_cpu_count", lambda: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 1180 * 1024**2)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 2918 * 1024**2)
     monkeypatch.setattr(resources.platform, "machine", lambda: "aarch64")
@@ -369,6 +387,7 @@ def test_detect_device_resources_keeps_capacity_tier_when_available_memory_is_lo
 ) -> None:
     """Keep persistent cache/voice policy stable even under transient memory pressure."""
     monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
+    monkeypatch.setattr(resources, "available_physical_cpu_count", lambda: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 1024**3)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
@@ -385,6 +404,7 @@ def test_detect_device_resources_without_available_memory_keeps_capacity_tier(
 ) -> None:
     """Fall back to capacity tier and log unknown when available RAM is unreadable."""
     monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
+    monkeypatch.setattr(resources, "available_physical_cpu_count", lambda: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: None)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 4 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "x86_64")
@@ -403,6 +423,7 @@ def test_detect_device_resources_treats_unavailable_cpu_flags_as_unknown(
 ) -> None:
     """Do not mark a Windows or FreeBSD host as weak when CPU flags cannot be probed."""
     monkeypatch.setattr(resources, "available_cpu_count", lambda **_kwargs: 8)
+    monkeypatch.setattr(resources, "available_physical_cpu_count", lambda: 8)
     monkeypatch.setattr(resources, "available_memory_bytes", lambda: 8 * 1024**3)
     monkeypatch.setattr(resources, "memory_capacity_bytes", lambda: 16 * 1024**3)
     monkeypatch.setattr(resources.platform, "machine", lambda: "amd64")
