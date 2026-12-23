@@ -456,13 +456,13 @@ def warn_if_weak_device(
         actions.append("monitor inference latency and memory use")
     guidance = "; ".join(actions)
 
-    weak_hardware = (
-        memory_tier_weak or low_memory or memory_unknown or cpu_limited or resources.cpu_weak
-    )
+    weak_hardware = confirmed_low_total_memory or low_memory or cpu_limited or resources.cpu_weak
     if weak_hardware:
         prefix = "Weak hardware detected"
     elif low_headroom:
         prefix = "Low memory headroom detected"
+    elif memory_capacity_unknown or memory_unknown:
+        prefix = "Memory information unavailable"
     else:
         prefix = "Engine/CPU compatibility warning"
     _LOGGER.warning(

@@ -350,7 +350,7 @@ def test_detect_device_resources_treats_unavailable_cpu_flags_as_unknown(
     monkeypatch.setattr(
         resources,
         "detect_cpu_variant",
-        lambda: pytest.fail("variant should not be probed without CPU flags"),
+        lambda _flags: pytest.fail("variant should not be probed without CPU flags"),
     )
     with caplog.at_level("INFO", logger=resources.__name__):
         detected = resources.detect_device_resources()
@@ -477,15 +477,16 @@ def test_warn_if_weak_device_reports_unknown_memory_separately(
     device = DeviceResources(
         8,
         None,
-        4 * 1024**3,
-        DeviceTier.AVERAGE,
+        16 * 1024**3,
+        DeviceTier.STRONG,
         "x86_64",
-        "sse4",
+        "avx2",
         False,
     )
     with caplog.at_level("WARNING", logger=resources.__name__):
         resources.warn_if_weak_device(device, "nghitts", 1, 4, 64 * 1024**2)
-    assert "Weak hardware detected (available RAM unknown)" in caplog.text
+    assert "Memory information unavailable (available RAM unknown)" in caplog.text
+    assert "Weak hardware detected" not in caplog.text
     assert "low available RAM" not in caplog.text
     assert "available_memory_mb=unknown" in caplog.text
     assert "Available RAM could not be determined" in caplog.text
@@ -596,7 +597,10 @@ def test_warn_if_weak_device_handles_unknown_metadata(
     device = DeviceResources(4, None, None, DeviceTier.WEAK, "", "unknown", False)
     with caplog.at_level("WARNING", logger=resources.__name__):
         resources.warn_if_weak_device(device, "nghitts", 1, 4, 0)
-    assert "Weak hardware detected (total RAM unknown, available RAM unknown)" in caplog.text
+    assert (
+        "Memory information unavailable (total RAM unknown, available RAM unknown)" in caplog.text
+    )
+    assert "Weak hardware detected" not in caplog.text
     assert "low total memory" not in caplog.text
     assert "without a Python traceback" not in caplog.text
     assert "cpu_arch=unknown" in caplog.text
