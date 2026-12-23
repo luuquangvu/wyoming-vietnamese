@@ -502,9 +502,6 @@ def _count_physical_cores_linux(cpu_set: set[int] | None = None) -> int:
     if cores := _parse_cpuinfo_cores(content, cpu_set):
         return len(cores)
 
-    if processors := _parse_cpuinfo_processors(content, cpu_set):
-        return len(processors)
-
     raise ValueError("could not find any physical core in /proc/cpuinfo")
 
 

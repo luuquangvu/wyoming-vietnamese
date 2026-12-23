@@ -264,7 +264,8 @@ def test_count_physical_cores_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     arm_content = "processor : 0\n\nprocessor : 1\n\n"
     cpuinfo_file.write_text(arm_content, encoding="utf-8")
-    assert _count_physical_cores_linux() == 2
+    with pytest.raises(ValueError, match="could not find any physical core"):
+        _count_physical_cores_linux()
 
     cpuinfo_file.write_text("bogus info\n", encoding="utf-8")
     with pytest.raises(ValueError, match="could not find any physical core"):

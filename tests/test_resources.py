@@ -667,28 +667,29 @@ def test_warn_if_weak_device_uses_physical_core_target_on_smt(
 def test_warn_if_weak_device_reports_unknown_cpu_variant_separately(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Describe unknown CPU variants distinctly from known edge CPU variants."""
+    """Describe unknown variants separately while retaining SMT thread guidance."""
     device = DeviceResources(
-        4,
+        8,
         9 * 1024**3,
         16 * 1024**3,
         DeviceTier.STRONG,
         "x86_64",
         "unknown",
         False,
+        4,
     )
     with caplog.at_level("WARNING", logger=resources.__name__):
         resources.warn_if_weak_device(
             device,
             "zerotts",
             2,
-            4,
+            8,
             64 * 1024**2,
             stt_engine="gipformer",
         )
     assert "Engine/CPU compatibility warning (zerotts on unknown CPU variant)" in caplog.text
     assert "edge CPU variant" not in caplog.text
-    assert "reduce CPU_THREADS" not in caplog.text
+    assert "reduce CPU_THREADS (currently 8; try 4)" in caplog.text
     assert "use a lighter TTS engine/model" in caplog.text
 
 
