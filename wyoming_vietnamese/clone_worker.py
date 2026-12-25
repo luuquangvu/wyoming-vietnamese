@@ -146,6 +146,8 @@ def main() -> None:
         if cloner is None:
             cloner = _load_cloner(Path(models), offline, threads)
         embedding, _ = cloner.encode_wav(wav)
+        if path.is_symlink() or recording_key(path) != key:
+            raise ValueError(f"Recording changed during encoding: {path}")
         _save_pack(Path(destination), embedding, key)
         _LOGGER.info("Prepared ZeroTTS voice: %s", Path(destination).stem)
 

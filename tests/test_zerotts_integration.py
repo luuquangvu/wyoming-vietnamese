@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from wyoming_vietnamese.const import ZeroTtsFile
 from wyoming_vietnamese.tts_model import ZEROTTS_VOICES_BY_ID
 from wyoming_vietnamese.zerotts_engine import (
     ZeroTtsGgmlEngine,
@@ -161,6 +162,8 @@ def real_engine(request: pytest.FixtureRequest) -> Iterator[ZeroTtsGgmlEngine]:
     """Build a real engine for both streaming execution modes."""
     assets, library, gguf = _required_assets()
     requested_pipelined, int8 = request.param
+    if int8 and not (assets / "onnx" / "codec" / ZeroTtsFile.DECODE_STEP_INT8_ONNX).is_file():
+        pytest.skip("optional ZeroTTS INT8 codec is missing")
     # Pipelining is derived from the thread budget: two threads pipeline while
     # one thread runs sequentially.
     engine = ZeroTtsGgmlEngine(

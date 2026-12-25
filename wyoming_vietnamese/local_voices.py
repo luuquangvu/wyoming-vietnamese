@@ -34,26 +34,31 @@ _LOGGER = logging.getLogger(__name__)
 type Voice = NghiTtsVoiceSpec | ZeroTtsVoiceSpec
 
 
+def _selected_source(entry: Path, requested: set[str], *, saved: bool) -> tuple[str, Path] | None:
+    """Resolve a selected recording, flat pack or imported pack directory."""
+    suffix = entry.suffix.lower()
+    if entry.name.startswith(".") or (saved and suffix != ".npz"):
+        return None
+    is_file = suffix in _FORMATS
+    voice_id = normalize_voice_id(entry.stem if is_file else entry.name)
+    if voice_id not in requested:
+        return None
+    source = entry if is_file else entry / "voice.npz"
+    if entry.is_symlink() or source.is_symlink():
+        raise ValueError(f"Symlinks are not supported for voice {voice_id!r}")
+    return (voice_id, source) if source.is_file() else None
+
+
 def _index_sources(directory: Path, requested: set[str], *, saved: bool) -> dict[str, Path]:
     """Scan once, preserving actual paths and rejecting ambiguous selected IDs."""
     found: dict[str, Path] = {}
     if not directory.is_dir():
         return found
     for entry in directory.iterdir():
-        if entry.name.startswith("."):
+        selected = _selected_source(entry, requested, saved=saved)
+        if selected is None:
             continue
-        suffix = entry.suffix.lower()
-        if saved and suffix != ".npz":
-            continue
-        is_file = saved or suffix in _FORMATS
-        voice_id = normalize_voice_id(entry.stem if is_file else entry.name)
-        if voice_id not in requested:
-            continue
-        source = entry if is_file else entry / "voice.npz"
-        if entry.is_symlink() or source.is_symlink():
-            raise ValueError(f"Symlinks are not supported for voice {voice_id!r}")
-        if not source.is_file():
-            continue
+        voice_id, source = selected
         if voice_id in found:
             raise ValueError(
                 f"Multiple sources for voice {voice_id!r}: {found[voice_id]}, {source}"
@@ -199,6 +204,27 @@ def _run_worker(
     )
 
 
+def _cached_embedding(voice: LocalZeroTtsVoice, key: str) -> bytes | None:
+    """Reuse a valid pack only when it matches the current recording and encoders."""
+    if not voice.pack.is_file():
+        return None
+    try:
+        embedding, stored = _read_pack(voice.pack)
+    except ValueError:
+        _LOGGER.warning("Rebuilding damaged pack for %s", voice.id)
+        return None
+    return embedding if stored == key else None
+
+
+def _bind_embedding(voice: Voice, embeddings: dict[str, bytes]) -> Voice:
+    """Bind the verified local embedding and its cache identity together."""
+    if not isinstance(voice, LocalZeroTtsVoice):
+        return voice
+    embedding = embeddings[voice.id]
+    artifact = replace(voice.artifact, sha256=hashlib.sha256(embedding).hexdigest())
+    return replace(voice, artifact=artifact, embedding=embedding)
+
+
 def prepare_local_voices(
     voices: tuple[Voice, ...], models: Path, offline: bool, threads: int
 ) -> tuple[Voice, ...]:
@@ -215,16 +241,11 @@ def prepare_local_voices(
                 embeddings[voice.id], _ = _read_pack(voice.pack)
                 continue
             key = recording_key(voice.recording)
-            if voice.pack.is_file():
-                try:
-                    embedding, stored = _read_pack(voice.pack)
-                except ValueError:
-                    _LOGGER.warning("Rebuilding damaged pack for %s", voice.id)
-                else:
-                    if stored == key:
-                        embeddings[voice.id] = embedding
-                        continue
-            jobs.append((str(voice.recording), str(voice.pack), key))
+            cached = _cached_embedding(voice, key)
+            if cached is None:
+                jobs.append((str(voice.recording), str(voice.pack), key))
+            else:
+                embeddings[voice.id] = cached
         if jobs:
             _run_worker(models, offline, threads, jobs)
             for _, path, key in jobs:
@@ -233,11 +254,4 @@ def prepare_local_voices(
                     raise ValueError(f"Unexpected recording fingerprint in {path}")
                 embeddings[normalize_voice_id(Path(path).stem)] = embedding
 
-    def prepared(voice: Voice) -> Voice:
-        if not isinstance(voice, LocalZeroTtsVoice):
-            return voice
-        embedding = embeddings[voice.id]
-        artifact = replace(voice.artifact, sha256=hashlib.sha256(embedding).hexdigest())
-        return replace(voice, artifact=artifact, embedding=embedding)
-
-    return tuple(prepared(v) for v in voices)
+    return tuple(_bind_embedding(v, embeddings) for v in voices)

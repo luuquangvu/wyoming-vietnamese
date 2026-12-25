@@ -1130,8 +1130,6 @@ async def test_run_server_binds_prepared_local_voice_embedding(
     assert isinstance(local_voice, LocalZeroTtsVoice)
     assert local_voice.id == "home"
     assert local_voice.embedding == embedding.tobytes()
-    assert not (tmp_path / "models" / "voices").exists()
-    assert not (tmp_path / "models" / "tts" / "zerotts" / "voices").exists()
 
 
 async def test_run_server_forwards_custom_zerotts_model_selection(

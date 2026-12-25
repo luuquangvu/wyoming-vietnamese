@@ -214,6 +214,30 @@ def test_worker_shares_encoders_and_preserves_previous_pack(tmp_path: Path) -> N
     assert local_voices._read_pack(pack) == (_embedding().tobytes(), job[2])
 
 
+def test_worker_rejects_recording_changed_during_encoding(tmp_path: Path) -> None:
+    """Keep the previous pack if the recording changes while the encoder runs."""
+    source = tmp_path / "home.wav"
+    source.write_bytes(b"original")
+    pack = tmp_path / "home.npz"
+    pack.write_bytes(b"previous")
+    job = [str(source), str(pack), local_voices.recording_key(source)]
+
+    def encode(_wav: np.ndarray) -> tuple[np.ndarray, None]:
+        """Simulate replacing the recording during inference."""
+        source.write_bytes(b"modified")
+        return _embedding(), None
+
+    payload = json.dumps([str(tmp_path), True, 2, [job]])
+    with (
+        patch("sys.stdin", io.StringIO(payload)),
+        patch.object(clone_worker, "_load_cloner", return_value=Mock(encode_wav=encode)),
+        patch.object(clone_worker, "_decode"),
+        pytest.raises(ValueError, match="changed during encoding"),
+    ):
+        clone_worker.main()
+    assert pack.read_bytes() == b"previous"
+
+
 def test_encoder_download_is_pinned_and_lazy(tmp_path: Path) -> None:
     """Use verified local encoders without any Hub checks and reject a bad download."""
     snapshot = tmp_path / "snapshot"

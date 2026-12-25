@@ -1626,6 +1626,21 @@ def _tts_has_changes(tts: TtsComparison, zerotts: ZeroTtsComparison) -> bool:
     return any(_has_changed_artifact(voice.artifacts) for voice in tts.voices)
 
 
+def _update_encoder_pins(
+    content: str, encoders: tuple[HfModelComparison, ...], changes: list[str]
+) -> str:
+    """Update ZeroTTS encoder revisions and require every pinned encoder file."""
+    content = _update_hf_revisions_in_content(content, encoders, changes, "ZeroTTS")
+    for encoder in encoders:
+        for artifact in encoder.artifacts:
+            if not artifact.remote_present:
+                raise ModelCheckError(
+                    f"Missing encoder file: {encoder.repo}/{artifact.remote_name}"
+                )
+            content = _update_one_zerotts_artifact(content, artifact, changes)
+    return content
+
+
 def _plan_tts_model_updates(
     tts_path: Path,
     tts: TtsComparison,
@@ -1678,14 +1693,7 @@ def _plan_tts_model_updates(
             content = content[: match.start(2)] + zerotts.remote_revision + content[match.end(2) :]
             changes.append(f"ZeroTTS revision: {old_revision} -> {zerotts.remote_revision}")
 
-    content = _update_hf_revisions_in_content(content, zerotts.encoders, changes, "ZeroTTS")
-    for encoder in zerotts.encoders:
-        for artifact in encoder.artifacts:
-            if not artifact.remote_present:
-                raise ModelCheckError(
-                    f"Missing encoder file: {encoder.repo}/{artifact.remote_name}"
-                )
-            content = _update_one_zerotts_artifact(content, artifact, changes)
+    content = _update_encoder_pins(content, zerotts.encoders, changes)
     content = _update_zerotts_artifacts_in_content(content, zerotts, changes)
     content = _update_zerotts_voices_in_content(content, zerotts.voices, changes)
     content = _update_nghitts_voices_in_content(content, tts.voices, changes)
