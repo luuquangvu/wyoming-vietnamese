@@ -60,6 +60,7 @@ from wyoming_vietnamese.download import (
     quantize_row_q8_0_to_q4_0,
     setup_hf_environment,
 )
+from wyoming_vietnamese.local_voices import find_local_voice
 from wyoming_vietnamese.stt_model import (
     GIPFORMER_MODEL,
     ZIPFORMER_MODEL,
@@ -1072,14 +1073,18 @@ def test_download_models_structures_zerotts_quality_mode(
         lambda: ZeroTtsVariant.AVX2,
     )
 
+    recording = tmp_path / "home.wav"
+    recording.write_bytes(b"local recording")
+    local = find_local_voice("home", tmp_path, recording, tmp_path / "home.npz")
     paths = download_models(
         tmp_path / "cache",
         tmp_path / "models",
-        (test_voice,),
+        (local, test_voice),
         tts_engine=TtsEngine.ZEROTTS,
     )
 
     assert paths[TTS_DIR] == tmp_path / "models" / TTS_DIR / TtsEngine.ZEROTTS
+    assert not (paths[TTS_DIR] / "voices" / local.id).exists()
     assert (paths[TTS_DIR] / ZeroTtsDirectory.GGUF / ZeroTtsFile.DEFAULT_GGUF_MODEL).is_file()
     assert (paths[TTS_DIR] / "config.json").is_file()
     assert (paths[TTS_DIR] / "tokenizer.json").is_file()

@@ -54,6 +54,7 @@ from .tts_model import (
     ZEROTTS_MODEL,
     ZEROTTS_Q4_MODEL,
     ZEROTTS_VOICES,
+    LocalZeroTtsVoice,
     NghiTtsVoiceSpec,
     ZeroTtsArtifact,
     ZeroTtsModelResolution,
@@ -240,6 +241,8 @@ def download_models(
             _structure_stt_files(stt_snapshot, stt_dest, stt_model)
 
     if tts_engine_name == TtsEngine.ZEROTTS:
+        # Local embeddings are verified separately, outside the pinned GGUF snapshot.
+        tts_voices = tuple(v for v in tts_voices if not isinstance(v, LocalZeroTtsVoice))
         if zerotts_quant is not None:
             effective_quant = zerotts_quant
         elif model_env := os.environ.get(ZeroTtsEnv.MODEL, "").strip():
@@ -1305,20 +1308,21 @@ def _structure_zerotts_files(
     return copied_paths
 
 
-def _copy_or_link(src: Path, dst: Path) -> None:
+def _copy_or_link(src: Path, dst: Path, *, replace_existing: bool = False) -> None:
     """Atomically hard-link an asset, falling back to a metadata-preserving copy."""
     source = src.resolve(strict=True)
     source_stat = source.stat()
     if dst.is_file():
-        with contextlib.suppress(OSError):
-            if os.path.samefile(source, dst):
+        if not replace_existing:
+            with contextlib.suppress(OSError):
+                if os.path.samefile(source, dst):
+                    return
+            destination_stat = dst.stat()
+            if (
+                source_stat.st_size == destination_stat.st_size
+                and source_stat.st_mtime_ns == destination_stat.st_mtime_ns
+            ):
                 return
-        destination_stat = dst.stat()
-        if (
-            source_stat.st_size == destination_stat.st_size
-            and source_stat.st_mtime_ns == destination_stat.st_mtime_ns
-        ):
-            return
     elif dst.exists():
         shutil.rmtree(dst)
 

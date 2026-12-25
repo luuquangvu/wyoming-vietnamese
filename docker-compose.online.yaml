@@ -19,6 +19,7 @@ services:
     volumes:
       - cache:/app/.cache
       - models:/app/models
+      # - ./voices:/app/voices:ro # ZeroTTS: uyen-nhi.m4a -> TTS_VOICE: "uyen-nhi, maichi"
 
 volumes:
   cache:

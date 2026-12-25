@@ -165,6 +165,14 @@ Bạn có thể chỉnh sửa tệp `docker-compose.online.yaml`, thay đổi `T
 > [!IMPORTANT]
 > Mỗi engine TTS chỉ nhận danh sách mã giọng tương ứng của nó. Không cấu hình lẫn lộn mã giọng của `nghitts` sang `zerotts` hoặc ngược lại.
 
+### Dùng giọng của bạn với ZeroTTS
+
+1. Ghi **3–30 giây** giọng nói rõ, không nhạc nền. Chỉ dùng giọng của bạn hoặc người đã đồng ý. Lưu bản ghi vào thư mục `voices` cạnh `docker-compose.online.yaml`, ví dụ `voices/Uyen Nhi.m4a`.
+2. Trong `docker-compose.online.yaml`, bỏ dấu `#` trước dòng `- ./voices:/app/voices:ro` và đặt `TTS_ENGINE: "zerotts"`, `TTS_VOICE: "uyen-nhi, maichi"`. Mã giọng lấy từ tên file, viết thường không dấu và nối các từ bằng `-`.
+3. Chạy `docker compose -f docker-compose.online.yaml up -d`. Khi container khởi động xong, vào Home Assistant, chọn **Tải lại (Reload)** cho tích hợp **Wyoming Protocol** để cập nhật danh sách giọng, rồi chọn `uyen-nhi`.
+
+Hỗ trợ WAV, M4A, MP3, FLAC và OGG (tối đa 32 MiB). Lần đầu tạo giọng cần tải thêm khoảng 185 MB. Bản ghi được xử lý ngay trên thiết bị.
+
 ### Các cấu hình mẫu thường dùng theo nhu cầu phần cứng
 
 Bạn có thể tùy ý kết hợp `STT_ENGINE` và `TTS_ENGINE` trong tệp `docker-compose.online.yaml` để phù hợp với thiết bị của mình:

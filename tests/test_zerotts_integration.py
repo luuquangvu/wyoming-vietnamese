@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from wyoming_vietnamese.const import ZeroTtsFile
 from wyoming_vietnamese.tts_model import ZEROTTS_VOICES_BY_ID
 from wyoming_vietnamese.zerotts_engine import (
     ZeroTtsGgmlEngine,
@@ -153,11 +154,16 @@ def test_native_library_default_search_ignores_assets_override(
     assert _native_library() == library
 
 
-@pytest.fixture(params=[True, False], ids=["pipelined", "sequential"])
+@pytest.fixture(
+    params=[(True, True), (True, False), (False, True), (False, False)],
+    ids=["pipeline-int8", "pipeline-fp32", "sequential-int8", "sequential-fp32"],
+)
 def real_engine(request: pytest.FixtureRequest) -> Iterator[ZeroTtsGgmlEngine]:
     """Build a real engine for both streaming execution modes."""
     assets, library, gguf = _required_assets()
-    requested_pipelined = bool(request.param)
+    requested_pipelined, int8 = request.param
+    if int8 and not (assets / "onnx" / "codec" / ZeroTtsFile.DECODE_STEP_INT8_ONNX).is_file():
+        pytest.skip("optional ZeroTTS INT8 codec is missing")
     # Pipelining is derived from the thread budget: two threads pipeline while
     # one thread runs sequentially.
     engine = ZeroTtsGgmlEngine(
@@ -165,25 +171,27 @@ def real_engine(request: pytest.FixtureRequest) -> Iterator[ZeroTtsGgmlEngine]:
         gguf_path=gguf,
         voices=(ZEROTTS_VOICES_BY_ID["maichi"],),
         num_threads=2 if requested_pipelined else 1,
+        codec_int8=int8,
         custom_lib_path=library,
     )
-    if engine.pipelined is not requested_pipelined:
-        total_threads = engine.total_threads
-        engine.close()
-        if requested_pipelined:
-            pytest.skip(
-                "pipelining was requested but is unavailable with "
-                f"total_threads={total_threads}; run on a host with at least two CPUs"
-            )
-        pytest.fail(f"engine unexpectedly enabled pipelining with total_threads={total_threads}")
-    loaded_name = getattr(engine._lib, "_name", None)
-    loaded_path = Path(str(loaded_name)).resolve() if loaded_name else None
-    if loaded_path != library.resolve():
-        engine.close()
-        pytest.fail(
-            f"selected native library {library} was not loaded; engine loaded {loaded_name!r}"
-        )
     try:
+        assert engine.codec_int8 is int8
+        if engine.pipelined is not requested_pipelined:
+            total_threads = engine.total_threads
+            if requested_pipelined:
+                pytest.skip(
+                    "pipelining was requested but is unavailable with "
+                    f"total_threads={total_threads}; run on a host with at least two CPUs"
+                )
+            pytest.fail(
+                f"engine unexpectedly enabled pipelining with total_threads={total_threads}"
+            )
+        loaded_name = getattr(engine._lib, "_name", None)
+        loaded_path = Path(str(loaded_name)).resolve() if loaded_name else None
+        if loaded_path != library.resolve():
+            pytest.fail(
+                f"selected native library {library} was not loaded; engine loaded {loaded_name!r}"
+            )
         yield engine
     finally:
         engine.close()

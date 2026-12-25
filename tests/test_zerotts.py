@@ -42,7 +42,7 @@ from wyoming_vietnamese.cpu import (
 )
 from wyoming_vietnamese.errors import SynthesisOutputLimitError, SynthesisTextLimitError
 from wyoming_vietnamese.tts import warm_up_tts
-from wyoming_vietnamese.tts_model import ZEROTTS_VOICES
+from wyoming_vietnamese.tts_model import ZEROTTS_VOICES, LocalZeroTtsVoice, ZeroTtsArtifact
 from wyoming_vietnamese.zerotts_engine import (
     _BUSY_WAIT_SLICE_SECONDS,
     _ZEROTTS_RUNTIME_DEPENDENCIES,
@@ -740,6 +740,48 @@ def test_zerotts_engine_init_releases_context_on_config_error(tmp_path: Path) ->
     fake_cdll.zerotts_free.assert_called_once_with(999999)
 
 
+def test_zerotts_engine_loads_prepared_local_voice_without_voice_directory(
+    tmp_path: Path,
+) -> None:
+    """Use LocalZeroTtsVoice.embedding when no downloaded voice directory exists."""
+    model_dir, gguf_path = _setup_mock_zerotts_assets(tmp_path)
+    shutil.rmtree(model_dir / "voices")
+    embedding = np.full((1, 32, 64), 0.5, dtype=np.float32)
+    voice = LocalZeroTtsVoice(
+        id="home",
+        name="home",
+        gender="",
+        description="Local ZeroTTS voice",
+        artifact=ZeroTtsArtifact("", "home.npz", "digest"),
+        pack=tmp_path / "zerotts-voices" / "home.npz",
+        recording=None,
+        embedding=embedding.tobytes(),
+    )
+    fake_cdll = MagicMock()
+    fake_cdll.zerotts_init_from_file.return_value = 888888
+    dummy_hp = _ZeroTtsHParams(d_model=64, n_voice_queries=32, num_codebooks=8)
+    fake_cdll.zerotts_hparams_of.return_value = ctypes.pointer(dummy_hp)
+
+    with (
+        patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
+        patch("zerotts.tokenizer.load_tokenizer", return_value=Mock(return_value=[1, 2])),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", return_value=MagicMock()),
+    ):
+        engine = ZeroTtsGgmlEngine(
+            model_dir=model_dir,
+            gguf_path=gguf_path,
+            voices=(voice,),
+            num_threads=1,
+        )
+
+    try:
+        assert not (model_dir / "voices").exists()
+        resolved = engine._resolve_voice_embedding("home")
+        assert np.array_equal(resolved, embedding.reshape(-1))
+    finally:
+        engine.close()
+
+
 def test_zerotts_engine_missing_voice_pack_raises_error(tmp_path: Path) -> None:
     """Test missing voice pack raises FileNotFoundError and frees native context."""
     model_dir, gguf_path = _setup_mock_zerotts_assets(tmp_path)
@@ -758,7 +800,7 @@ def test_zerotts_engine_missing_voice_pack_raises_error(tmp_path: Path) -> None:
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", return_value=fake_codec),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", return_value=fake_codec),
         pytest.raises(FileNotFoundError, match=r"Voice pack file not found for baotrang"),
     ):
         ZeroTtsGgmlEngine(
@@ -787,7 +829,7 @@ def test_zerotts_engine_mismatched_voice_embedding_size_raises(tmp_path: Path) -
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", return_value=fake_codec),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", return_value=fake_codec),
         pytest.raises(
             ValueError,
             match=r"Invalid voice embedding size for maichi: expected 2048, got 10",
@@ -840,7 +882,7 @@ def _setup_engine_fixture(
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", return_value=fake_codec),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", return_value=fake_codec),
     ):
         engine = ZeroTtsGgmlEngine(
             model_dir=model_dir,
@@ -5466,15 +5508,17 @@ def test_zerotts_engine_codec_int8_binding_and_fallback(
     fake_cdll.zerotts_hparams_of.return_value = ctypes.pointer(dummy_hp)
 
     fake_tokenizer = Mock(return_value=[1, 2, 3])
-    fake_decoder = MagicMock()
-    fake_decoder._decode_step_sess = "FP32_SESSION"
-    fake_codec_cls = Mock(return_value=fake_decoder)
+    fp32_path = model_dir / "onnx" / "codec" / ZeroTtsFile.DECODE_STEP_ONNX
+    (fp32_path.parent / "codec_browser_onnx_meta.json").write_text(
+        '{"streaming_decode":{"transformer_offsets":[{"input_name":"offset","shape":[1]}]}}',
+        encoding="utf-8",
+    )
 
-    # 1. codec_int8=False (default) leaves FP32 session alone
+    # FP32 starts exactly one streaming session.
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
+        patch("onnxruntime.InferenceSession", return_value="FP32_SESSION") as mock_fp32,
     ):
         engine_fp32 = ZeroTtsGgmlEngine(
             model_dir=model_dir,
@@ -5483,8 +5527,10 @@ def test_zerotts_engine_codec_int8_binding_and_fallback(
             codec_int8=False,
         )
         assert engine_fp32._codec._decode_step_sess == "FP32_SESSION"
+        mock_fp32.assert_called_once()
+        assert mock_fp32.call_args.args[0] == str(fp32_path)
 
-    # 2. codec_int8=True when INT8 asset file exists replaces session
+    # INT8 bypasses both FP32 sessions entirely.
     int8_path = model_dir / "onnx" / "codec" / ZeroTtsFile.DECODE_STEP_INT8_ONNX
     int8_path.parent.mkdir(parents=True, exist_ok=True)
     int8_path.write_bytes(b"INT8_DUMMY_ONNX")
@@ -5493,7 +5539,6 @@ def test_zerotts_engine_codec_int8_binding_and_fallback(
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
         patch("onnxruntime.InferenceSession", return_value=fake_ort_session) as mock_ort,
     ):
         engine_int8 = ZeroTtsGgmlEngine(
@@ -5503,22 +5548,25 @@ def test_zerotts_engine_codec_int8_binding_and_fallback(
             codec_int8=True,
         )
         assert engine_int8._codec._decode_step_sess is fake_ort_session
+        first = engine_int8._codec.streaming_decoder()
+        second = engine_int8._codec.streaming_decoder()
+        assert first._state is not second._state
+        first._state["offset"][0] = 10
+        assert second._state["offset"][0] == 0
+        first.close()
+        assert first._state["offset"][0] == 0
+        assert first._session is second._session is fake_ort_session
         mock_ort.assert_called_once()
         assert mock_ort.call_args[0][0] == str(int8_path)
         assert mock_ort.call_args.kwargs["providers"] == ["CPUExecutionProvider"]
-        session_options = mock_ort.call_args.kwargs["sess_options"]
-        assert session_options is not None
-        assert session_options.get_session_config_entry("session.intra_op.allow_spinning") == "0"
-        assert session_options.get_session_config_entry("session.inter_op.allow_spinning") == "0"
 
     # 3. codec_int8=True when INT8 asset is missing gracefully falls back to FP32
     int8_path.unlink()
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
+        patch("onnxruntime.InferenceSession", return_value="FP32_FALLBACK_SESSION") as mock_missing,
     ):
-        fake_decoder._decode_step_sess = "FP32_FALLBACK_SESSION"
         engine_missing = ZeroTtsGgmlEngine(
             model_dir=model_dir,
             gguf_path=gguf_path,
@@ -5526,16 +5574,18 @@ def test_zerotts_engine_codec_int8_binding_and_fallback(
             codec_int8=True,
         )
         assert engine_missing._codec._decode_step_sess == "FP32_FALLBACK_SESSION"
+        assert engine_missing.codec_int8 is False
 
     # 4. codec_int8=True when session creation raises exception retains FP32 session
     int8_path.write_bytes(b"INT8_CORRUPT_ONNX")
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
-        patch("onnxruntime.InferenceSession", side_effect=RuntimeError("Corrupt INT8 file")),
+        patch(
+            "onnxruntime.InferenceSession",
+            side_effect=[RuntimeError("Corrupt INT8 file"), "FP32_RETAINED_ON_ERROR"],
+        ) as mock_fallback,
     ):
-        fake_decoder._decode_step_sess = "FP32_RETAINED_ON_ERROR"
         engine_fail = ZeroTtsGgmlEngine(
             model_dir=model_dir,
             gguf_path=gguf_path,
@@ -5544,21 +5594,17 @@ def test_zerotts_engine_codec_int8_binding_and_fallback(
         )
         assert engine_fail._codec._decode_step_sess == "FP32_RETAINED_ON_ERROR"
 
-    # 5. codec_int8=True when decoder lacks _decode_step_sess attribute
-    fake_decoder_no_attr = MagicMock(spec=[])
-    fake_codec_cls_no_attr = Mock(return_value=fake_decoder_no_attr)
-    with (
-        patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
-        patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls_no_attr),
-    ):
-        engine_no_attr = ZeroTtsGgmlEngine(
-            model_dir=model_dir,
-            gguf_path=gguf_path,
-            voices=voices,
-            codec_int8=True,
-        )
-        assert not hasattr(engine_no_attr._codec, "_decode_step_sess")
+        assert engine_fail.codec_int8 is False
+        assert [call.args[0] for call in mock_fallback.call_args_list] == [
+            str(int8_path),
+            str(fp32_path),
+        ]
+
+    for factory in (mock_fp32, mock_ort, mock_missing, mock_fallback):
+        session_options = factory.call_args.kwargs["sess_options"]
+        assert session_options is not None
+        assert session_options.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+        assert session_options.get_session_config_entry("session.inter_op.allow_spinning") == "0"
 
 
 def test_zerotts_engine_edge_env_variables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5583,7 +5629,7 @@ def test_zerotts_engine_edge_env_variables(tmp_path: Path, monkeypatch: pytest.M
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", fake_codec_cls),
     ):
         engine_true = ZeroTtsGgmlEngine(
             model_dir=model_dir,
@@ -5597,7 +5643,7 @@ def test_zerotts_engine_edge_env_variables(tmp_path: Path, monkeypatch: pytest.M
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", fake_codec_cls),
     ):
         engine_false = ZeroTtsGgmlEngine(
             model_dir=model_dir,
@@ -5611,7 +5657,7 @@ def test_zerotts_engine_edge_env_variables(tmp_path: Path, monkeypatch: pytest.M
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", fake_codec_cls),
     ):
         engine_q4 = ZeroTtsGgmlEngine(
             model_dir=model_dir,
@@ -5634,7 +5680,7 @@ def test_zerotts_engine_edge_env_variables(tmp_path: Path, monkeypatch: pytest.M
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", fake_codec_cls),
     ):
         engine_edge = ZeroTtsGgmlEngine(
             model_dir=model_dir,
@@ -5650,7 +5696,7 @@ def test_zerotts_engine_edge_env_variables(tmp_path: Path, monkeypatch: pytest.M
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=fake_tokenizer),
-        patch("zerotts.codec.MossCodecDecoder", fake_codec_cls),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", fake_codec_cls),
     ):
         engine_desktop = ZeroTtsGgmlEngine(
             model_dir=model_dir,
@@ -5857,7 +5903,7 @@ def test_zerotts_engine_initialization_without_native_set_max_codebooks(tmp_path
     with (
         patch("wyoming_vietnamese.zerotts_engine.resolve_zerotts_ggml_lib", return_value=fake_cdll),
         patch("zerotts.tokenizer.load_tokenizer", return_value=Mock(return_value=[1, 2, 3])),
-        patch("zerotts.codec.MossCodecDecoder", return_value=MagicMock()),
+        patch.object(ZeroTtsGgmlEngine, "_init_neural_codec", return_value=MagicMock()),
     ):
         engine = ZeroTtsGgmlEngine(
             model_dir=model_dir, gguf_path=gguf_path, voices=voices, max_codebooks=4

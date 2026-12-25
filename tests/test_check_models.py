@@ -19,7 +19,13 @@ import pytest
 from tools import check_models
 from wyoming_vietnamese.const import ZEROTTS_REPO_ID, ZeroTtsFile
 from wyoming_vietnamese.stt_model import GIPFORMER_MODEL, ZIPFORMER_MODEL
-from wyoming_vietnamese.tts_model import NGHITTS_VOICES, ZEROTTS_MODEL, ZEROTTS_VOICES
+from wyoming_vietnamese.tts_model import (
+    CODEC_ENCODER,
+    NGHITTS_VOICES,
+    VOICE_ENCODER,
+    ZEROTTS_MODEL,
+    ZEROTTS_VOICES,
+)
 
 
 class _ResponseStream(BytesIO):
@@ -87,7 +93,7 @@ def _fake_urlopen(request: Request, **_kwargs: object) -> AbstractContextManager
         return _response(model_files + voice_files)
     if url.endswith(f"/api/models/{ZEROTTS_REPO_ID}"):
         return _response({"sha": ZEROTTS_MODEL.revision})
-    for stt_spec in (ZIPFORMER_MODEL, GIPFORMER_MODEL):
+    for stt_spec in (ZIPFORMER_MODEL, GIPFORMER_MODEL, VOICE_ENCODER, CODEC_ENCODER):
         if f"/api/models/{stt_spec.repo}/tree/" in url or (
             "/tree/" in url and stt_spec.repo in url
         ):
@@ -149,6 +155,11 @@ def test_compare_models_reports_new_voice_and_matching_stt(
     assert report.zerotts.added_voice_ids == ()
     assert report.zerotts.removed_voice_ids == ()
     assert report.zerotts.needs_update is False
+    assert [model.repo for model in report.zerotts.encoders] == [
+        VOICE_ENCODER.repo,
+        CODEC_ENCODER.repo,
+    ]
+    assert [a.status for m in report.zerotts.encoders for a in m.artifacts] == ["MATCH"] * 4
     assert all(artifact.remote_present for artifact in report.zerotts.artifacts)
     assert report.nghitts == report.tts
     assert report.needs_update is True
@@ -181,6 +192,61 @@ def test_slugify_voice_name_matches_local_id_convention() -> None:
     """Test display names become usable suggested voice IDs."""
     assert check_models._slugify_voice_name("Ngọc Huyền (mới)") == "ngoc-huyen-moi"
     assert check_models._slugify_voice_name("Mỹ Tâm Real") == "my-tam-real"
+    assert check_models._slugify_voice_name("ĐẶNG__Minh (01)") == "dang-minh-01"
+
+
+def test_encoder_hashes_and_updates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Compare metadata at HEAD, report drift and update the worker's shared pins."""
+    revision = "a" * 40
+    new_hash = "b" * 64
+    entries: dict[str, str | None] = {a.remote_name: a.sha256 for a in CODEC_ENCODER.artifacts}
+    metadata = CODEC_ENCODER.artifacts[0]
+    entries[metadata.remote_name] = None
+    monkeypatch.setattr(check_models, "_remote_hf_revision", lambda *_: revision)
+    monkeypatch.setattr(check_models, "_remote_hf_tree_entries", lambda *_: entries)
+    requests: list[str] = []
+
+    def fetch(url: str, timeout: int) -> str:
+        requests.append(url)
+        return new_hash
+
+    monkeypatch.setattr(check_models, "_request_sha256", fetch)
+    skipped = check_models._compare_encoder(CODEC_ENCODER, "codec", 1, hash_artifacts=False)
+    assert skipped.artifacts[0].status == "UNKNOWN"
+    assert not requests
+    model = check_models._compare_encoder(CODEC_ENCODER, "codec", 1, hash_artifacts=True)
+    assert len(requests) == 1
+    assert requests[0].endswith(f"/{CODEC_ENCODER.repo}/resolve/{revision}/{metadata.remote_name}")
+    assert model.artifacts[0].status == "CHANGED"
+    assert replace(model, remote_revision=model.local_revision).needs_update
+    base = _make_test_report()
+    report = replace(base, zerotts=replace(base.zerotts, encoders=(model,)))
+    assert report.needs_update
+    check_models._print_report(report)
+    output = capsys.readouterr().out
+    assert "RESULT: UPDATE_REQUIRED" in output
+    assert f"CHANGED {metadata.remote_name}" in output
+    data = check_models._report_to_dict(report)["zerotts"]
+    assert isinstance(data, dict)
+    assert data["encoders"][0]["artifacts"][0]["remote_sha256"] == new_hash
+    target = tmp_path / "tts_model.py"
+    source = Path(__file__).resolve().parents[1] / "wyoming_vietnamese/tts_model.py"
+    target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    check_models.update_model_pins(report, models_dir=tmp_path)
+    updated = target.read_text(encoding="utf-8")
+    assert revision in updated
+    assert new_hash in updated
+    assert ZEROTTS_MODEL.revision in updated
+    assert VOICE_ENCODER.revision in updated
+    del entries[metadata.remote_name]
+    missing = check_models._compare_encoder(CODEC_ENCODER, "codec", 1, hash_artifacts=True)
+    assert missing.artifacts[0].status == "REMOVED"
+    with pytest.raises(check_models.ModelCheckError, match="unresolved artifacts"):
+        check_models.update_model_pins(
+            replace(base, zerotts=replace(base.zerotts, encoders=(missing,))), models_dir=tmp_path
+        )
 
 
 def test_request_sha256_streams_remote_content(monkeypatch) -> None:
@@ -1687,6 +1753,162 @@ def test_update_model_pins_updates_shared_nghitts_config_once(tmp_path: Path) ->
     assert f'_NGHITTS_COMMON_CONFIG_SHA256 = "{shared_cfg_new}"' in tts_file.read_text(
         encoding="utf-8"
     )
+
+
+def test_update_model_pins_updates_equal_digest_config_constants_by_voice_group(
+    tmp_path: Path,
+) -> None:
+    """Resolve shared config constants from voice declarations even when digests match."""
+    stt_file = tmp_path / "stt_model.py"
+    stt_file.write_text("", encoding="utf-8")
+
+    old_sha = "1" * 64
+    north_sha = "2" * 64
+    south_sha = "3" * 64
+    tts_file = tmp_path / "tts_model.py"
+    original = (
+        f'_NGHITTS_COMMON_CONFIG_SHA256 = "{old_sha}"\n'
+        f'_NGHITTS_SOUTH_CONFIG_SHA256 = "{old_sha}"\n'
+        "NGHITTS_VOICES = (\n"
+        f'    _voice("north", "North Voice", "{"4" * 64}"),\n'
+        f'    _south_voice("south", "South Voice", "{"5" * 64}"),\n'
+        ")\n"
+    )
+    tts_file.write_text(original, encoding="utf-8")
+    voices = (
+        check_models.VoiceComparison(
+            name="North Voice",
+            voice_id="north",
+            artifacts=(
+                check_models.ArtifactComparison("North Voice.onnx.json", old_sha, north_sha, True),
+            ),
+        ),
+        check_models.VoiceComparison(
+            name="South Voice",
+            voice_id="south",
+            artifacts=(
+                check_models.ArtifactComparison("South Voice.onnx.json", old_sha, south_sha, True),
+            ),
+        ),
+    )
+    report = _make_test_report(tts_voices=voices)
+
+    changes = check_models.update_model_pins(report, models_dir=tmp_path)
+
+    assert changes == [
+        f"NghiTTS config [_NGHITTS_COMMON_CONFIG_SHA256]: {old_sha} -> {north_sha}",
+        f"NghiTTS config [_NGHITTS_SOUTH_CONFIG_SHA256]: {old_sha} -> {south_sha}",
+    ]
+    updated = tts_file.read_text(encoding="utf-8")
+    assert f'_NGHITTS_COMMON_CONFIG_SHA256 = "{north_sha}"' in updated
+    assert f'_NGHITTS_SOUTH_CONFIG_SHA256 = "{south_sha}"' in updated
+
+
+def test_update_model_pins_updates_one_equal_digest_config_group(tmp_path: Path) -> None:
+    """Update only the shared config constant belonging to the changed voice group."""
+    stt_file = tmp_path / "stt_model.py"
+    stt_file.write_text("", encoding="utf-8")
+
+    old_sha = "1" * 64
+    south_sha = "2" * 64
+    tts_file = tmp_path / "tts_model.py"
+    tts_file.write_text(
+        f'_NGHITTS_COMMON_CONFIG_SHA256 = "{old_sha}"\n'
+        f'_NGHITTS_SOUTH_CONFIG_SHA256 = "{old_sha}"\n'
+        "NGHITTS_VOICES = (\n"
+        f'    _voice("north", "North Voice", "{"4" * 64}"),\n'
+        f'    _south_voice("south", "South Voice", "{"5" * 64}"),\n'
+        ")\n",
+        encoding="utf-8",
+    )
+    south_config = check_models.VoiceComparison(
+        name="South Voice",
+        voice_id="south",
+        artifacts=(
+            check_models.ArtifactComparison("South Voice.onnx.json", old_sha, south_sha, True),
+        ),
+    )
+    report = _make_test_report(tts_voices=(south_config,))
+
+    changes = check_models.update_model_pins(report, models_dir=tmp_path)
+
+    assert changes == [f"NghiTTS config [_NGHITTS_SOUTH_CONFIG_SHA256]: {old_sha} -> {south_sha}"]
+    updated = tts_file.read_text(encoding="utf-8")
+    assert f'_NGHITTS_COMMON_CONFIG_SHA256 = "{old_sha}"' in updated
+    assert f'_NGHITTS_SOUTH_CONFIG_SHA256 = "{south_sha}"' in updated
+
+
+def test_update_model_pins_rejects_conflicting_shared_config_digests(tmp_path: Path) -> None:
+    """Reject voices sharing one config constant when their remote digests differ."""
+    stt_file = tmp_path / "stt_model.py"
+    stt_file.write_text("", encoding="utf-8")
+
+    old_sha = "1" * 64
+    first_sha = "2" * 64
+    second_sha = "3" * 64
+    tts_file = tmp_path / "tts_model.py"
+    original = (
+        f'_NGHITTS_COMMON_CONFIG_SHA256 = "{old_sha}"\n'
+        "NGHITTS_VOICES = (\n"
+        f'    _voice("v1", "Voice One", "{"4" * 64}"),\n'
+        f'    _voice("v2", "Voice Two", "{"5" * 64}"),\n'
+        ")\n"
+    )
+    tts_file.write_text(original, encoding="utf-8")
+    voices = (
+        check_models.VoiceComparison(
+            name="Voice One",
+            voice_id="v1",
+            artifacts=(
+                check_models.ArtifactComparison("Voice One.onnx.json", old_sha, first_sha, True),
+            ),
+        ),
+        check_models.VoiceComparison(
+            name="Voice Two",
+            voice_id="v2",
+            artifacts=(
+                check_models.ArtifactComparison("Voice Two.onnx.json", old_sha, second_sha, True),
+            ),
+        ),
+    )
+    report = _make_test_report(tts_voices=voices)
+
+    with pytest.raises(check_models.ModelCheckError, match="Conflicting NghiTTS config updates"):
+        check_models.update_model_pins(report, models_dir=tmp_path)
+    assert tts_file.read_text(encoding="utf-8") == original
+
+
+def test_update_model_pins_rejects_remote_digest_from_unrelated_config_constant(
+    tmp_path: Path,
+) -> None:
+    """Match a remote config digest only against the constant used by that voice."""
+    stt_file = tmp_path / "stt_model.py"
+    stt_file.write_text("", encoding="utf-8")
+
+    old_sha = "1" * 64
+    remote_sha = "2" * 64
+    unrelated_sha = "3" * 64
+    tts_file = tmp_path / "tts_model.py"
+    original = (
+        f'_NGHITTS_COMMON_CONFIG_SHA256 = "{remote_sha}"\n'
+        f'_NGHITTS_SOUTH_CONFIG_SHA256 = "{unrelated_sha}"\n'
+        "NGHITTS_VOICES = (\n"
+        f'    _south_voice("south", "South Voice", "{"4" * 64}"),\n'
+        ")\n"
+    )
+    tts_file.write_text(original, encoding="utf-8")
+    voice = check_models.VoiceComparison(
+        name="South Voice",
+        voice_id="south",
+        artifacts=(
+            check_models.ArtifactComparison("South Voice.onnx.json", old_sha, remote_sha, True),
+        ),
+    )
+    report = _make_test_report(tts_voices=(voice,))
+
+    with pytest.raises(check_models.ModelCheckError, match="Failed to update NghiTTS voice pin"):
+        check_models.update_model_pins(report, models_dir=tmp_path)
+    assert tts_file.read_text(encoding="utf-8") == original
 
 
 def test_main_update_flag_json_includes_voice_review_note(

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import suppress
 
 from wyoming.event import async_read_event, async_write_event
 from wyoming.info import Describe, Info
 
-from .config import ServerConfig
+from .config import get_wyoming_port
 
 _LOGGER = logging.getLogger("healthcheck")
 
@@ -44,11 +45,11 @@ async def check_port(
 async def async_main() -> int:
     """Check configured services and return a process exit code."""
     try:
-        config = ServerConfig.from_env()
+        port = get_wyoming_port(os.environ)
     except ValueError:
         return 1
 
-    healthy = await check_port(config.port)
+    healthy = await check_port(port)
     return 0 if healthy else 1
 
 
