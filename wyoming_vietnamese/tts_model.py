@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from .const import (
 )
 from .cpu import detect_cpu_variant
 
+_VOICE_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _NGHITTS_COMMON_CONFIG_SHA256 = "971f57f8d504223fee5b40d664f503cf769baf7db21f7d2ae0554a75d07de2f8"
 _NGHITTS_SOUTH_CONFIG_SHA256 = "77c49591a8786c1842e06c328360cb5ccd6aa8b57322b2373e19c69f81452a0a"
 
@@ -191,6 +193,24 @@ NGHITTS_VOICES_BY_ID = {voice.id: voice for voice in NGHITTS_VOICES}
 DEFAULT_ZEROTTS_VOICE_ID = "maichi"
 
 
+def normalize_voice_id(name: str) -> str:
+    """Keep canonical IDs cheap and transliterate other names consistently across hosts."""
+    if _VOICE_ID_PATTERN.fullmatch(name):
+        return name
+
+    from slugify import slugify
+
+    # Filenames are plain text. Preserve commas as separators even between digits.
+    return slugify(
+        name.replace(",", "-"),
+        separator="-",
+        backend="text-unidecode",
+        entities=False,
+        decimal=False,
+        hexadecimal=False,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ZeroTtsArtifact:
     """Immutable identity and integrity metadata for one pinned ZeroTTS repository file."""
@@ -198,6 +218,49 @@ class ZeroTtsArtifact:
     remote_name: str
     local_name: str
     sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class EncoderSpec:
+    """Pinned clone-only assets from one independent Hugging Face repository."""
+
+    repo: str
+    revision: str
+    artifacts: tuple[ZeroTtsArtifact, ...]
+
+
+VOICE_ENCODER = EncoderSpec(
+    repo="zeroweight-ai/ZeroTTS",
+    revision="c6a2fa2e3e265134985e33b8cf8d86487574a8c4",
+    artifacts=(
+        ZeroTtsArtifact(
+            "onnx/voice_encoder.onnx",
+            "onnx/voice_encoder.onnx",
+            "f6b84e65108d39bbff4f82927881c608778015fa36aba253c8336c08ab239f13",
+        ),
+    ),
+)
+CODEC_ENCODER = EncoderSpec(
+    repo="OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
+    revision="ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae",
+    artifacts=(
+        ZeroTtsArtifact(
+            "codec_browser_onnx_meta.json",
+            "codec_browser_onnx_meta.json",
+            "3e291c883bb7d11ff2fe8e964e3e495519760358859f35c951254c7741592731",
+        ),
+        ZeroTtsArtifact(
+            "moss_audio_tokenizer_encode.onnx",
+            "moss_audio_tokenizer_encode.onnx",
+            "eadea4a645abdcf98714c7aead122ee2ce7da6e080f9f80b977cd1ca8e19473a",
+        ),
+        ZeroTtsArtifact(
+            "moss_audio_tokenizer_encode.data",
+            "moss_audio_tokenizer_encode.data",
+            "aa751265b2bab2887eac224484546b194875aa7494b607115439b3dc6b228a2c",
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -635,6 +698,15 @@ class ZeroTtsVoiceSpec:
     def artifacts(self) -> tuple[ZeroTtsArtifact, ...]:
         """Return every pinned file for this voice."""
         return (self.artifact,)
+
+
+@dataclass(frozen=True, slots=True)
+class LocalZeroTtsVoice(ZeroTtsVoiceSpec):
+    """A configured local pack, optionally built from a reference recording."""
+
+    pack: Path
+    recording: Path | None
+    embedding: bytes = b""
 
 
 def _zerotts_voice(

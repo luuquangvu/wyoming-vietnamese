@@ -33,10 +33,13 @@ from .const import (
 from .tts_model import (
     DEFAULT_NGHITTS_VOICE_ID,
     DEFAULT_ZEROTTS_VOICE_ID,
+    NGHITTS_VOICES_BY_ID,
+    ZEROTTS_VOICES_BY_ID,
     NghiTtsVoiceSpec,
     ZeroTtsVoiceSpec,
     get_voice,
     is_zerotts_edge_variant,
+    normalize_voice_id,
     normalize_zerotts_model,
     resolve_quality_codebooks,
     resolve_quality_zerotts_model,
@@ -45,6 +48,7 @@ from .tts_model import (
 AnyVoiceSpec = NghiTtsVoiceSpec | ZeroTtsVoiceSpec
 
 _LOGGER = logging.getLogger(__name__)
+_VOICE_SEPARATOR_PATTERN = re.compile(r"[,\s]+")
 
 DEPRECATED_SETTINGS = frozenset(
     {
@@ -98,6 +102,11 @@ def _get_int(
         suffix = f" and at most {maximum}" if maximum is not None else ""
         raise ValueError(f"{name} must be at least {minimum}{suffix}")
     return value
+
+
+def get_wyoming_port(environ: Mapping[str, str]) -> int:
+    """Read the shared endpoint without loading model or voice configuration."""
+    return _get_int(environ, "WYOMING_PORT", DEFAULT_PORT, minimum=1, maximum=65535)
 
 
 def _validate_float_bounds(
@@ -187,11 +196,29 @@ def _get_tts_voices(
         DEFAULT_ZEROTTS_VOICE_ID if tts_engine == TtsEngine.ZEROTTS else DEFAULT_NGHITTS_VOICE_ID
     )
     raw_value = _get_required_text(environ, "TTS_VOICE", default_voice_id)
-    voice_ids = [voice_id.lower() for voice_id in re.split(r"[,\s]+", raw_value) if voice_id]
+    voice_ids = [value.lower() for value in _VOICE_SEPARATOR_PATTERN.split(raw_value) if value]
     if not voice_ids:
         raise ValueError("TTS_VOICE must contain at least one voice ID")
+    if tts_engine == TtsEngine.ZEROTTS:
+        if any("/" in value or "\\" in value for value in voice_ids):
+            raise ValueError("TTS_VOICE must be one of the available IDs, not a path")
+        voice_ids = [normalize_voice_id(value) for value in voice_ids]
+        if any(not value or len(value) > 64 for value in voice_ids):
+            raise ValueError("TTS_VOICE IDs must contain 1-64 characters after normalization")
     if len(set(voice_ids)) != len(voice_ids):
         raise ValueError("TTS_VOICE must not contain duplicate voice IDs")
+
+    if tts_engine == TtsEngine.ZEROTTS and (
+        requested := set(voice_ids).difference(ZEROTTS_VOICES_BY_ID, NGHITTS_VOICES_BY_ID)
+    ):
+        from .local_voices import find_local_voices
+
+        local = find_local_voices(
+            requested,
+            Path(_get_required_text(environ, "ZEROTTS_VOICES_DIR", "/app/voices")).expanduser(),
+            Path(_get_required_text(environ, "DOWNLOAD_DIR", DEFAULT_DOWNLOAD_DIR)).expanduser(),
+        )
+        return tuple(local.get(v) or get_voice(v, engine=tts_engine) for v in voice_ids)
     return tuple(get_voice(voice_id, engine=tts_engine) for voice_id in voice_ids)
 
 
@@ -295,7 +322,7 @@ class ServerConfig:
         zerotts_quality = _get_zerotts_quality(env)
         zerotts_model = _get_zerotts_model(env, quality=zerotts_quality)
         return cls(
-            port=_get_int(env, "WYOMING_PORT", DEFAULT_PORT, minimum=1, maximum=65535),
+            port=get_wyoming_port(env),
             stt_engine=stt_engine,
             tts_engine=tts_engine,
             tts_voices=_get_tts_voices(env, tts_engine),

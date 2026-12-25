@@ -45,6 +45,7 @@ from .cpu import (
 from .errors import SynthesisOutputLimitError, SynthesisTextLimitError
 from .tts_model import (
     ZEROTTS_VOICES_BY_ID,
+    LocalZeroTtsVoice,
     ZeroTtsVoiceSpec,
     is_zerotts_edge_variant,
     resolve_quality_codebooks,
@@ -1209,47 +1210,37 @@ class ZeroTtsGgmlEngine:
         Returns:
             Configured MossCodecDecoder instance.
         """
-        from zerotts.codec import MossCodecDecoder
+        from .streaming_codec import StreamingCodec
 
         codec_dir = model_dir / "onnx" / "codec"
-        decoder = MossCodecDecoder(
-            codec_dir,
-            intra_op_num_threads=self.codec_threads,
-        )
         if self.codec_int8:
             int8_step_path = codec_dir / ZeroTtsFile.DECODE_STEP_INT8_ONNX
             if int8_step_path.is_file():
-                if not hasattr(decoder, "_decode_step_sess"):
-                    _LOGGER.warning(
-                        "ZeroTTS INT8 codec binding unavailable; decoder missing _decode_step_sess",
-                    )
+                try:
+                    session = self._create_decode_session(int8_step_path, int8=True)
+                except Exception as err:
+                    _LOGGER.warning("Failed to create ZeroTTS INT8 session (%s); using FP32", err)
                 else:
-                    try:
-                        int8_sess = self._create_int8_decode_session(int8_step_path)
-                    except Exception as err:
-                        _LOGGER.warning(
-                            "Failed to create ZeroTTS INT8 decode session (%s); "
-                            "retaining FP32 decoding",
-                            err,
-                        )
-                    else:
-                        decoder._decode_step_sess = int8_sess
-                        _LOGGER.info(
-                            "ZeroTTS bound optimized INT8 neural codec: %s",
-                            int8_step_path.name,
-                        )
+                    _LOGGER.info(
+                        "ZeroTTS bound optimized INT8 neural codec: %s", int8_step_path.name
+                    )
+                    return StreamingCodec(codec_dir, session)
             else:
                 _LOGGER.debug(
                     "ZeroTTS INT8 codec enabled but %s not found; using FP32 baseline",
                     int8_step_path,
                 )
-        return decoder
+            # Cache identity must follow the effective decoder, including fallback.
+            self.codec_int8 = False
+        session = self._create_decode_session(codec_dir / ZeroTtsFile.DECODE_STEP_ONNX, int8=False)
+        return StreamingCodec(codec_dir, session)
 
-    def _create_int8_decode_session(self, int8_step_path: Path) -> ort.InferenceSession:
-        """Create an ONNX Runtime inference session configured for INT8 decode step.
+    def _create_decode_session(self, path: Path, *, int8: bool) -> ort.InferenceSession:
+        """Create only the streaming session from the verified local codec layout.
 
         Args:
-            int8_step_path: Path to the quantized INT8 decode step ONNX model.
+            path: Local decode step ONNX model, alongside its external weights.
+            int8: Whether the graph uses INT8 instead of the shared FP32 weights.
 
         Returns:
             Configured onnxruntime InferenceSession instance.
@@ -1263,8 +1254,14 @@ class ZeroTtsGgmlEngine:
         # Sleep idle workers so they do not steal GGML cores between decodes.
         sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        # Only external cache symlinks need the ORT 1.24-1.31 compatibility copy.
+        weights = path.with_name(ZeroTtsFile.DECODE_SHARED_DATA)
+        add_weights = getattr(sess_options, "add_external_initializers_from_files_in_memory", None)
+        if not int8 and weights.is_symlink() and add_weights is not None:
+            data = weights.read_bytes()
+            add_weights([weights.name], [data], [len(data)])
         return ort.InferenceSession(
-            str(int8_step_path),
+            str(path),
             sess_options=sess_options,
             providers=["CPUExecutionProvider"],
         )
@@ -1285,7 +1282,14 @@ class ZeroTtsGgmlEngine:
         }
 
         for voice in voices:
-            self._load_voice_embedding(voice.id)
+            if isinstance(voice, LocalZeroTtsVoice):
+                emb = np.frombuffer(voice.embedding, dtype=np.float32)
+                if emb.size != int(self._hp.n_voice_queries) * int(self._hp.d_model):
+                    raise ValueError(f"Local voice {voice.id!r} does not match this GGUF model")
+                self._voice_embeddings[voice.id] = emb
+                self._voice_embeddings[voice.name] = emb
+            else:
+                self._load_voice_embedding(voice.id)
 
     def _load_voice_embedding(self, voice_id: str) -> None:
         """Load and cache the precomputed voice latent embedding.

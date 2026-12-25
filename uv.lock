@@ -193,20 +193,20 @@ wheels = [
 
 [[package]]
 name = "httpcore2"
-version = "2.18.1"
+version = "2.18.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "h11" },
     { name = "truststore" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5b/0a/1876043c01e3b70e99f7191e7ee27d7814ce78c53bbd45192fe49b4b1f1d/httpcore2-2.18.1.tar.gz", hash = "sha256:102fedc5041ea203b7776445c5a3a41566d8225b030a4bb33cd9c7486645cd5e", size = 72736, upload-time = "2026-12-07T12:51:55.224Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/7d/326e14a6cefea596280dabd176cdd5c3dc81eb26e5df68105b74c6015661/httpcore2-2.18.2.tar.gz", hash = "sha256:a794e9d7aecebfa87b67cb0d1b4db07eb307ffb7775c6c95c7f9de2e7b1c791d", size = 72949, upload-time = "2026-12-23T19:01:52.039Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3a/99/f09b0debe5548a1c72bda118309d664b281d463670d7afc54094e21784ab/httpcore2-2.18.1-py3-none-any.whl", hash = "sha256:7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252", size = 87299, upload-time = "2026-12-07T12:51:52.188Z" },
+    { url = "https://files.pythonhosted.org/packages/83/18/be7c49a7aa79290e42d8458b6d011d6f10f08f5d2f610fe9a35ed973cf60/httpcore2-2.18.2-py3-none-any.whl", hash = "sha256:cd1679a427a9ae15145b8c5489d38f1a2e3eaf800c6172ad5047c4eb0fececf9", size = 87423, upload-time = "2026-12-23T19:01:49.031Z" },
 ]
 
 [[package]]
 name = "httpx2"
-version = "2.18.1"
+version = "2.18.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio", marker = "sys_platform != 'emscripten'" },
@@ -215,9 +215,9 @@ dependencies = [
     { name = "idna" },
     { name = "truststore", marker = "sys_platform != 'emscripten'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/07/34/15ac43ec1628a2528169ae86189ebdfa59bf7987e75fe3060a858f3c0902/httpx2-2.18.1.tar.gz", hash = "sha256:f88c9d269efd0b6ee4a8e646a58d2729e91deca8573c99b735de5c9623cb58d6", size = 106142, upload-time = "2026-12-07T12:51:56.39Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/14/df83a1a4c537d28c33ad5aaa023e3bfb8d30ba362b11786c13e3424dcf82/httpx2-2.18.2.tar.gz", hash = "sha256:2efbda213d2f2d3dc92516b7269b18f038fde2abdaaec9a57f14fa169fee22db", size = 107336, upload-time = "2026-12-23T19:01:53.317Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ec/bc/be583006efe6a5bd50d64d3bbbea90d2bd42a5541868eda4d13359e17d18/httpx2-2.18.1-py3-none-any.whl", hash = "sha256:72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372", size = 99428, upload-time = "2026-12-07T12:51:53.786Z" },
+    { url = "https://files.pythonhosted.org/packages/89/cf/47238c5b6763fb4467dd13e2b5a2c17b95bf96838280421a8f9818655c9b/httpx2-2.18.2-py3-none-any.whl", hash = "sha256:fd5a5442460e9ee9ca8c20cb8a804353a6405b53ede0deb63eecc530e357acc9", size = 100319, upload-time = "2026-12-23T19:01:50.627Z" },
 ]
 
 [[package]]
@@ -653,6 +653,18 @@ wheels = [
 ]
 
 [[package]]
+name = "python-slugify"
+version = "9.2.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "text-unidecode" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/1a/79/e372831f1d0f467731876d01ce3ed7caa4377cc63ade39104ad655e2c116/python_slugify-9.2.1.tar.gz", hash = "sha256:6fc4952279d6f757f4d1a3f4818a2a712d17aeaa38e5123a44bda56df81fe37c", size = 69991, upload-time = "2026-12-07T14:00:40.036Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/97/c1/0ccb7dcc3c1101c9b08fff8b82997010dc1a7356755092e7e5142079adfe/python_slugify-9.2.1-py3-none-any.whl", hash = "sha256:e8632a79ae1acda22ce0fc0d57e996dcd996fcb8fab6e4bfdf94c60ad7bfa0d8", size = 17558, upload-time = "2026-12-07T14:00:38.991Z" },
+]
+
+[[package]]
 name = "pyyaml"
 version = "6.0.5"
 source = { registry = "https://pypi.org/simple" }
@@ -795,6 +807,15 @@ wheels = [
 ]
 
 [[package]]
+name = "text-unidecode"
+version = "1.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ab/e2/e9a00f0ccb71718418230718b3d900e71a5d16e701a3dae079a21e9cd8f8/text-unidecode-1.3.tar.gz", hash = "sha256:bad6603bb14d279193107714b288be206cac565dfa49aa5b105294dd5c4aab93", size = 76885, upload-time = "2019-08-30T21:36:45.405Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a6/a5/c0b6468d3824fe3fde30dbb5e1f687b291608f9473681bbf7dabbf5a87d7/text_unidecode-1.3-py2.py3-none-any.whl", hash = "sha256:1311f10e8b895935241623731c2ba64f4c455287888b18189350b67134a822e8", size = 78154, upload-time = "2019-08-30T21:37:03.543Z" },
+]
+
+[[package]]
 name = "tokenizers"
 version = "0.23.3"
 source = { registry = "https://pypi.org/simple" }
@@ -910,6 +931,7 @@ dependencies = [
     { name = "numpy" },
     { name = "piper-phonemize" },
     { name = "psutil" },
+    { name = "python-slugify" },
     { name = "sherpa-onnx" },
     { name = "sherpa-onnx-core" },
     { name = "tokenizers" },
@@ -942,11 +964,12 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "piper-phonemize", specifier = ">=1.5.9" },
     { name = "psutil", specifier = ">=7.2.2" },
+    { name = "python-slugify", specifier = ">=9.2.1" },
     { name = "sherpa-onnx", specifier = ">=2.0.4" },
     { name = "sherpa-onnx-core", specifier = ">=2.0.4" },
     { name = "tokenizers", specifier = ">=0.23.3,<1.0" },
     { name = "wyoming", specifier = ">=1.12.0" },
-    { name = "zerotts", specifier = ">=0.1.5" },
+    { name = "zerotts", specifier = ">=0.2.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -970,7 +993,7 @@ dev = [
 
 [[package]]
 name = "zerotts"
-version = "0.1.5"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -978,7 +1001,7 @@ dependencies = [
     { name = "onnxruntime" },
     { name = "tokenizers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/a7/f64eb6a9b6bf3d13f1383e9df2d2c50f955817a5fb549fdf25839cc544f7/zerotts-0.1.5.tar.gz", hash = "sha256:1e0fcdd15100dd6b2ebbcebc06c37401277f31ea98469d1f2809a9e1a7a75b58", size = 78461, upload-time = "2026-09-15T06:43:28.356Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/57/ce/e8a7be8ad9e45c7b4999d6fbf44bb2499d281d82d1f19e7d7f63e00e6236/zerotts-0.2.0.tar.gz", hash = "sha256:1c33b0229e62ffe8fc2808565be0f75eaac10c4eeb530a98b61f8b77fec1e2f9", size = 92921, upload-time = "2026-12-24T17:48:27.595Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/76/30/172226606ccfabfb78080c86c82e58b87fe6f21f2ca8619e8602e2fb5ba6/zerotts-0.1.5-py3-none-any.whl", hash = "sha256:9b4ceade901c224db33f675794c2c2f7c6d9190fd8f97b74c85efe62cef1c04b", size = 67306, upload-time = "2026-09-15T06:43:27.018Z" },
+    { url = "https://files.pythonhosted.org/packages/59/c7/59c825c75b11ffefebdfb62598035b76454016d276b8e5a60d4d44f49f60/zerotts-0.2.0-py3-none-any.whl", hash = "sha256:7815f2cf0365aac5440eac24b25949b918b4276c6def1eeddfdc498d748b88c5", size = 79472, upload-time = "2026-12-24T17:48:26.304Z" },
 ]

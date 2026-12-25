@@ -10,7 +10,6 @@ import shutil
 import stat
 import sys
 import tempfile
-import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -43,11 +42,15 @@ from wyoming_vietnamese.stt_model import (
     SttModelSpec,
 )
 from wyoming_vietnamese.tts_model import (
+    CODEC_ENCODER,
     NGHITTS_VOICES,
+    VOICE_ENCODER,
     ZEROTTS_MODEL,
     ZEROTTS_VOICES,
+    EncoderSpec,
     NghiTtsArtifact,
     NghiTtsVoiceSpec,
+    normalize_voice_id,
 )
 
 _USER_AGENT: Final = "wyoming-vietnamese-model-check/1.0"
@@ -57,11 +60,18 @@ _HF_API_BASE_URL: Final = HUGGINGFACE_API_MODELS_URL
 _NGHITTS_MODEL_BASE_URL: Final = _NGHITTS_MODEL_BASE_URL_SOURCE.rstrip("/")
 _MAX_JSON_RESPONSE_BYTES: Final = 4 * 1024 * 1024
 _SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+_NGHITTS_CONFIG_PIN_PATTERN: Final = re.compile(
+    r"(?P<const_name>_NGHITTS_(?:COMMON|SOUTH)_CONFIG_SHA256)\s*=\s*"
+    r"""["'](?P<digest>[^"']+)["']"""
+)
+_NGHITTS_CONFIG_CONSTANT_BY_DECLARATION: Final[dict[str, str]] = {
+    "_voice": "_NGHITTS_COMMON_CONFIG_SHA256",
+    "_south_voice": "_NGHITTS_SOUTH_CONFIG_SHA256",
+}
 _REVISION_PATTERN: Final = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _ZEROTTS_CORE_FILES: Final = tuple(artifact.remote_name for artifact in ZEROTTS_MODEL.artifacts)
 _LINK_HEADER_PATTERN: Final = re.compile(r"<([^>]+)>([^,]*)")
 _REL_PARAM_PATTERN: Final = re.compile(r"""\brel\s*=\s*(?:"([^"]*)"|([^"\s,;]+))""", re.IGNORECASE)
-_SLUG_NON_ALPHANUM_PATTERN: Final = re.compile(r"[^a-z0-9]+")
 _MAX_TREE_PAGES: Final = 1000
 _BUNDLED_ASSETS_DIR: Final[Path] = (
     Path(__file__).resolve().parent.parent / "wyoming_vietnamese" / "assets"
@@ -149,8 +159,8 @@ class TtsComparison:
 
 
 @dataclass(frozen=True, slots=True)
-class SttModelComparison:
-    """Compare one local STT model pin with Hugging Face."""
+class HfModelComparison:
+    """Compare one local model pin with Hugging Face."""
 
     engine: str
     repo: str
@@ -165,10 +175,13 @@ class SttModelComparison:
 
     @property
     def needs_update(self) -> bool:
-        """Return whether this STT model definition needs review."""
+        """Return whether this model definition needs review."""
         return self.revision_changed or any(
             artifact.status in {"CHANGED", "NEW", "REMOVED"} for artifact in self.artifacts
         )
+
+
+SttModelComparison = HfModelComparison
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +242,7 @@ class ZeroTtsComparison:
     artifacts: tuple[ArtifactComparison, ...]
     voices: tuple[VoiceComparison, ...] = ()
     hashes_checked: bool = True
+    encoders: tuple[HfModelComparison, ...] = ()
 
     @property
     def revision_changed(self) -> bool:
@@ -254,6 +268,7 @@ class ZeroTtsComparison:
             self.revision_changed
             or self.added_voice_ids
             or self.removed_voice_ids
+            or any(encoder.needs_update for encoder in self.encoders)
             or any(artifact.status in {"CHANGED", "NEW", "REMOVED"} for artifact in self.artifacts)
             or any(voice.status in {"CHANGED", "NEW", "REMOVED"} for voice in self.voices)
         )
@@ -458,8 +473,7 @@ def _remote_voice_artifacts(
 
 def _slugify_voice_name(name: str) -> str:
     """Return the repository's conventional ID form for a display name."""
-    normalized = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
-    return _SLUG_NON_ALPHANUM_PATTERN.sub("-", normalized.lower()).strip("-")
+    return normalize_voice_id(name)
 
 
 def _voice_artifacts_for_name(name: str) -> tuple[NghiTtsArtifact, ...]:
@@ -768,11 +782,31 @@ def _build_zerotts_artifact_comparison(
     )
 
 
+def _compare_encoder(
+    spec: EncoderSpec, name: str, timeout: int, *, hash_artifacts: bool
+) -> HfModelComparison:
+    """Use LFS SHA-256 where available and hash other files at the same remote revision."""
+    revision = _remote_hf_revision(spec.repo, timeout)
+    entries = _remote_hf_tree_entries(spec.repo, revision, timeout)
+    comparisons = []
+    for artifact in spec.artifacts:
+        path = artifact.remote_name
+        present = path in entries
+        digest = entries.get(path)
+        if hash_artifacts and present and digest is None:
+            url = f"{HUGGINGFACE_BASE_URL}/{spec.repo}/resolve/{revision}/{quote(path, safe='/')}"
+            digest = _request_sha256(url, timeout)
+            present = digest is not None
+        comparisons.append(ArtifactComparison(path, artifact.sha256, digest, present))
+    return HfModelComparison(name, spec.repo, spec.revision, revision, tuple(comparisons))
+
+
 def _compare_zerotts(
     timeout: int,
     *,
     hash_artifacts: bool = True,
     bundled_assets_dir: Path = _BUNDLED_ASSETS_DIR,
+    encoders: tuple[HfModelComparison, ...] = (),
 ) -> ZeroTtsComparison:
     """Compare the ZeroTTS voice catalogue and required files with Hugging Face."""
     remote_revision = _remote_hf_revision(ZEROTTS_REPO_ID, timeout)
@@ -845,6 +879,7 @@ def _compare_zerotts(
         artifacts=artifact_comparisons,
         voices=voice_comparisons,
         hashes_checked=hash_artifacts,
+        encoders=encoders,
     )
 
 
@@ -862,7 +897,15 @@ def compare_models(
     return ComparisonReport(
         _compare_tts(timeout, hash_artifacts=hash_tts),
         _compare_stt(timeout),
-        _compare_zerotts(timeout, hash_artifacts=hash_tts, bundled_assets_dir=bundled_assets_dir),
+        _compare_zerotts(
+            timeout,
+            hash_artifacts=hash_tts,
+            bundled_assets_dir=bundled_assets_dir,
+            encoders=(
+                _compare_encoder(VOICE_ENCODER, "voice_encoder", timeout, hash_artifacts=hash_tts),
+                _compare_encoder(CODEC_ENCODER, "codec_encoder", timeout, hash_artifacts=hash_tts),
+            ),
+        ),
     )
 
 
@@ -922,20 +965,27 @@ def _print_zerotts_report(zerotts: ZeroTtsComparison) -> None:
         print(f"  {voice.status:<7} {voice.name}")
         for artifact in voice.artifacts:
             print(_format_artifact(artifact))
+    for encoder in zerotts.encoders:
+        _print_hf_model(encoder)
+
+
+def _print_hf_model(model: HfModelComparison) -> None:
+    """Show the repository revision separately from each file's actual digest."""
+    revision_status = "CHANGED" if model.revision_changed else "MATCH"
+    print(f"  [{model.engine}] Repository: {model.repo}")
+    print(
+        f"  {revision_status:<7} revision local={model.local_revision} "
+        f"remote={model.remote_revision}"
+    )
+    for artifact in model.artifacts:
+        print(_format_artifact(artifact))
 
 
 def _print_stt_report(stt: SttComparison) -> None:
     """Print the STT comparison results."""
     print("STT")
     for model in stt.models:
-        revision_status = "CHANGED" if model.revision_changed else "MATCH"
-        print(f"  [{model.engine}] Repository: {model.repo}")
-        print(
-            f"  {revision_status:<7} revision local={model.local_revision} "
-            f"remote={model.remote_revision}"
-        )
-        for artifact in model.artifacts:
-            print(_format_artifact(artifact))
+        _print_hf_model(model)
 
 
 def _print_report(report: ComparisonReport) -> None:
@@ -954,6 +1004,19 @@ def _artifact_to_dict(artifact: ArtifactComparison) -> dict[str, object]:
         "remote_sha256": artifact.remote_sha256,
         "remote_present": artifact.remote_present,
         "status": artifact.status,
+    }
+
+
+def _hf_model_to_dict(model: HfModelComparison) -> dict[str, object]:
+    """Serialize a Hugging Face model and its pinned artifacts."""
+    return {
+        "engine": model.engine,
+        "repo": model.repo,
+        "local_revision": model.local_revision,
+        "remote_revision": model.remote_revision,
+        "revision_changed": model.revision_changed,
+        "needs_update": model.needs_update,
+        "artifacts": [_artifact_to_dict(artifact) for artifact in model.artifacts],
     }
 
 
@@ -989,6 +1052,7 @@ def _report_to_dict(report: ComparisonReport) -> dict[str, object]:
             "removed_voice_ids": report.zerotts.removed_voice_ids,
             "needs_update": report.zerotts.needs_update,
             "hashes_checked": report.zerotts.hashes_checked,
+            "encoders": [_hf_model_to_dict(model) for model in report.zerotts.encoders],
             "artifacts": [_artifact_to_dict(artifact) for artifact in report.zerotts.artifacts],
             "voices": [
                 {
@@ -1006,18 +1070,7 @@ def _report_to_dict(report: ComparisonReport) -> dict[str, object]:
             "remote_revision": report.stt.remote_revision,
             "revision_changed": report.stt.revision_changed,
             "needs_update": report.stt.needs_update,
-            "models": [
-                {
-                    "engine": model.engine,
-                    "repo": model.repo,
-                    "local_revision": model.local_revision,
-                    "remote_revision": model.remote_revision,
-                    "revision_changed": model.revision_changed,
-                    "needs_update": model.needs_update,
-                    "artifacts": [_artifact_to_dict(artifact) for artifact in model.artifacts],
-                }
-                for model in report.stt.models
-            ],
+            "models": [_hf_model_to_dict(model) for model in report.stt.models],
             "artifacts": [_artifact_to_dict(artifact) for artifact in report.stt.artifacts],
         },
     }
@@ -1081,12 +1134,13 @@ def _replace_exact_match(
     return compiled.sub(replacement, content, count=1), 1
 
 
-def _update_stt_revisions_in_content(
+def _update_hf_revisions_in_content(
     content: str,
-    models: tuple[SttModelComparison, ...],
+    models: tuple[HfModelComparison, ...],
     changes: list[str],
+    label: str,
 ) -> str:
-    """Update STT model revisions in stt_model.py content."""
+    """Update repository revisions only when all required artifacts are resolved."""
     for model in models:
         if not (model.revision_changed and model.remote_revision):
             continue
@@ -1095,7 +1149,7 @@ def _update_stt_revisions_in_content(
         ]:
             names = ", ".join(dict.fromkeys(unresolved))
             raise ModelCheckError(
-                f"Cannot update revision for STT model '{model.engine}' ({model.repo}): "
+                f"Cannot update revision for {label} model '{model.engine}' ({model.repo}): "
                 f"unresolved artifacts: {names}"
             )
         pattern = (
@@ -1106,16 +1160,17 @@ def _update_stt_revisions_in_content(
             pattern,
             rf'\g<1>"{model.remote_revision}"',
             content,
-            f"revision pin for STT model '{model.engine}' ({model.repo})",
+            f"revision pin for {label} model '{model.engine}' ({model.repo})",
         )
         if count == 0:
             raise ModelCheckError(
-                f"Failed to find revision pin for STT model '{model.engine}' ({model.repo})"
+                f"Failed to find revision pin for {label} model '{model.engine}' ({model.repo})"
             )
         if new_content != content:
             content = new_content
             changes.append(
-                f"STT [{model.engine}] revision: {model.local_revision} -> {model.remote_revision}"
+                f"{label} [{model.engine}] revision: "
+                f"{model.local_revision} -> {model.remote_revision}"
             )
     return content
 
@@ -1250,7 +1305,7 @@ def _plan_stt_model_updates(stt_path: Path, stt: SttComparison) -> tuple[str, st
     except OSError as err:
         raise ModelCheckError(f"Cannot read STT pins from '{stt_path}': {err}") from err
     changes: list[str] = []
-    content = _update_stt_revisions_in_content(original, stt.models, changes)
+    content = _update_hf_revisions_in_content(original, stt.models, changes, "STT")
     content = _update_stt_artifacts_in_content(content, stt.models, changes)
     return (original, content, changes) if changes else (original, original, [])
 
@@ -1410,6 +1465,29 @@ def _update_zerotts_voices_in_content(
     return content
 
 
+def _nghitts_voice_config_constant(
+    content: str, voice: VoiceComparison, voice_key: str
+) -> str | None:
+    """Return the shared config constant referenced by one voice declaration."""
+    patterns = (
+        rf'\b(?P<func>_voice|_south_voice)\(\s*["\']{re.escape(voice_key)}["\']',
+        (
+            rf'\b(?P<func>_voice|_south_voice)\(\s*["\'][^"\']*?["\']\s*,\s*'
+            rf'["\']{re.escape(voice.name)}["\']'
+        ),
+    )
+    for pattern in patterns:
+        matches = list(re.finditer(pattern, content))
+        if len(matches) > 1:
+            raise ModelCheckError(
+                f"Ambiguous matches found while resolving NghiTTS config constant for "
+                f"'{voice.name}' ({voice_key})"
+            )
+        if matches:
+            return _NGHITTS_CONFIG_CONSTANT_BY_DECLARATION[matches[0]["func"]]
+    return None
+
+
 def _update_nghitts_config_pin(
     content: str,
     voice: VoiceComparison,
@@ -1417,46 +1495,49 @@ def _update_nghitts_config_pin(
     local_sha256: str,
     remote_sha256: str,
     changes: list[str],
-    updated_shared_constants: set[str],
+    planned_config_digests: dict[str, str],
 ) -> tuple[str, bool]:
-    """Update shared NghiTTS config constant or verify it was already updated."""
-    config_pattern = (
-        r"((?P<const_name>_NGHITTS_COMMON_CONFIG_SHA256|_NGHITTS_SOUTH_CONFIG_SHA256)\s*=\s*)"
-        rf'["\']{re.escape(local_sha256)}["\']'
-    )
-    match = _find_exact_match(
-        config_pattern,
-        content,
-        f"NghiTTS config pin for '{voice.name}' ({voice_key})",
-    )
-    if match is not None:
-        const_name = match.group("const_name")
-        if const_name in updated_shared_constants:
-            return content, True
-        new_content, count = _replace_exact_match(
-            config_pattern,
-            rf'\g<1>"{remote_sha256}"',
-            content,
-            f"NghiTTS config pin for '{voice.name}' ({voice_key})",
+    """Update the shared NghiTTS config constant belonging to one voice."""
+    const_name = _nghitts_voice_config_constant(content, voice, voice_key)
+    if const_name is None:
+        return content, False
+    planned_remote = planned_config_digests.get(const_name)
+    if planned_remote is not None and planned_remote != remote_sha256:
+        raise ModelCheckError(
+            f"Conflicting NghiTTS config updates for {const_name}: "
+            f"'{voice.name}' ({voice_key}) requires {remote_sha256}, "
+            f"already planned {planned_remote}"
         )
-        if count > 0:
-            updated_shared_constants.add(const_name)
-            changes.append(f"NghiTTS config [{const_name}]: {local_sha256} -> {remote_sha256}")
-            return new_content, True
-    already_updated_pattern = (
-        r"(?:_NGHITTS_COMMON_CONFIG_SHA256|_NGHITTS_SOUTH_CONFIG_SHA256)\s*=\s*"
-        rf'["\']{re.escape(remote_sha256)}["\']'
-    )
-    if re.search(already_updated_pattern, content):
+    pins = [
+        pin
+        for pin in _NGHITTS_CONFIG_PIN_PATTERN.finditer(content)
+        if pin["const_name"] == const_name
+    ]
+    if len(pins) > 1:
+        raise ModelCheckError(
+            f"Ambiguous matches found while updating NghiTTS config pin for "
+            f"'{voice.name}' ({voice_key})"
+        )
+    if not pins:
+        return content, False
+    pin = pins[0]
+    current = pin["digest"]
+    if current == remote_sha256:
+        planned_config_digests[const_name] = remote_sha256
         return content, True
-    return content, False
+    if current != local_sha256:
+        return content, False
+    start, end = pin.span("digest")
+    planned_config_digests[const_name] = remote_sha256
+    changes.append(f"NghiTTS config [{const_name}]: {local_sha256} -> {remote_sha256}")
+    return content[:start] + remote_sha256 + content[end:], True
 
 
 def _update_one_nghitts_voice(
     content: str,
     voice: VoiceComparison,
     changes: list[str],
-    updated_shared_constants: set[str],
+    planned_config_digests: dict[str, str],
 ) -> str:
     """Update artifact digests for one NghiTTS voice targeted by voice declaration."""
     voice_key = voice.voice_id or voice.name
@@ -1505,7 +1586,7 @@ def _update_one_nghitts_voice(
                 local_sha,
                 remote_sha,
                 changes,
-                updated_shared_constants,
+                planned_config_digests,
             )
             if success:
                 continue
@@ -1526,14 +1607,16 @@ def _update_nghitts_voices_in_content(
     changes: list[str],
 ) -> str:
     """Update NghiTTS voice artifact hashes in tts_model.py content."""
-    updated_shared_constants: set[str] = set()
+    planned_config_digests: dict[str, str] = {}
     for voice in voices:
-        content = _update_one_nghitts_voice(content, voice, changes, updated_shared_constants)
+        content = _update_one_nghitts_voice(content, voice, changes, planned_config_digests)
     return content
 
 
 def _tts_has_changes(tts: TtsComparison, zerotts: ZeroTtsComparison) -> bool:
     """Return whether the TTS comparison contains any revision, artifact, or voice updates."""
+    if any(model.needs_update for model in zerotts.encoders):
+        return True
     if zerotts.revision_changed and bool(zerotts.remote_revision):
         return True
     if _has_changed_artifact(zerotts.artifacts):
@@ -1595,6 +1678,14 @@ def _plan_tts_model_updates(
             content = content[: match.start(2)] + zerotts.remote_revision + content[match.end(2) :]
             changes.append(f"ZeroTTS revision: {old_revision} -> {zerotts.remote_revision}")
 
+    content = _update_hf_revisions_in_content(content, zerotts.encoders, changes, "ZeroTTS")
+    for encoder in zerotts.encoders:
+        for artifact in encoder.artifacts:
+            if not artifact.remote_present:
+                raise ModelCheckError(
+                    f"Missing encoder file: {encoder.repo}/{artifact.remote_name}"
+                )
+            content = _update_one_zerotts_artifact(content, artifact, changes)
     content = _update_zerotts_artifacts_in_content(content, zerotts, changes)
     content = _update_zerotts_voices_in_content(content, zerotts.voices, changes)
     content = _update_nghitts_voices_in_content(content, tts.voices, changes)

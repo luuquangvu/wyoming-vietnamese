@@ -66,6 +66,7 @@ from wyoming_vietnamese.tts_model import (
     DEFAULT_ZEROTTS_VOICE,
     NGHITTS_VOICES_BY_ID,
     ZEROTTS_VOICES_BY_ID,
+    LocalZeroTtsVoice,
     ZeroTtsModelResolution,
 )
 
@@ -418,11 +419,15 @@ async def test_healthcheck_contains_connection_failure(monkeypatch: pytest.Monke
     assert await healthcheck.check_port(1234) is False
 
 
-async def test_healthcheck_async_main(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test healthcheck async main."""
+async def test_healthcheck_async_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Probe running services even if the mounted voice folder has changed."""
     check = AsyncMock(return_value=True)
     monkeypatch.setattr(healthcheck, "check_port", check)
     monkeypatch.setenv("WYOMING_PORT", "12000")
+    monkeypatch.setenv("TTS_ENGINE", "zerotts")
+    monkeypatch.setenv("TTS_VOICE", "removed")
+    monkeypatch.setenv("ZEROTTS_VOICES_DIR", str(tmp_path))
+    monkeypatch.setenv("DOWNLOAD_DIR", str(tmp_path))
     assert await healthcheck.async_main() == 0
     check.assert_awaited_once_with(12000)
 
@@ -1094,6 +1099,39 @@ async def _run_configured_zerotts_server(
     config = ServerConfig.from_env(base_env)
     await run_server(config, stop_event)
     return server, tts, init_zerotts, download, config
+
+
+async def test_run_server_binds_prepared_local_voice_embedding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prepare and bind a local voice without any downloaded voice directory."""
+    voices_dir = tmp_path / "voices"
+    pack = voices_dir / "home" / "voice.npz"
+    pack.parent.mkdir(parents=True)
+    embedding = np.full((1, 10, 768), 0.5, dtype=np.float32)
+    np.savez(pack, voice_emb=embedding, n_voice_queries=10)
+    download_result = {STT_DIR: tmp_path / "stt", TTS_DIR: tmp_path / "tts"}
+
+    server, tts, init_zerotts, _download, _config = await _run_configured_zerotts_server(
+        tmp_path,
+        monkeypatch,
+        download_result,
+        env_overrides={
+            "TTS_VOICE": "home",
+            "ZEROTTS_VOICES_DIR": str(voices_dir),
+        },
+    )
+
+    assert server.stopped is True
+    assert tts.closed is True
+    called_voices = init_zerotts.call_args.args[1]
+    assert len(called_voices) == 1
+    local_voice = called_voices[0]
+    assert isinstance(local_voice, LocalZeroTtsVoice)
+    assert local_voice.id == "home"
+    assert local_voice.embedding == embedding.tobytes()
+    assert not (tmp_path / "models" / "voices").exists()
+    assert not (tmp_path / "models" / "tts" / "zerotts" / "voices").exists()
 
 
 async def test_run_server_forwards_custom_zerotts_model_selection(

@@ -12,6 +12,7 @@ import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import Executor
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,7 @@ from .tts import (
 )
 from .tts_model import (
     ZEROTTS_MODEL,
+    LocalZeroTtsVoice,
     NghiTtsVoiceSpec,
     ZeroTtsModelResolution,
     ZeroTtsVoiceSpec,
@@ -764,6 +766,13 @@ async def run_server(
     _log_startup_configuration(server_config, cpu_threads, stt_model)
 
     paths = _download_configured_models(server_config)
+    if any(isinstance(v, LocalZeroTtsVoice) for v in active_voices):
+        from .local_voices import prepare_local_voices
+
+        active_voices = prepare_local_voices(
+            active_voices, server_config.download_dir, server_config.offline, cpu_threads
+        )
+        server_config = replace(server_config, tts_voices=active_voices)
 
     _LOGGER.info("Initializing Speech-to-Text engine (%s)", server_config.stt_engine)
     stt_recognizer = initialize_stt(
