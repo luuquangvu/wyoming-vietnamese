@@ -20,6 +20,7 @@ from wyoming.info import AsrModel, AsrProgram, Attribution, Describe, Info
 from .const import (
     HUGGINGFACE_BASE_URL,
     PROGRAM_NAME,
+    SHERPA_CPU_CONFIG,
     SHERPA_ONNX_REPO_URL,
     SUPPORTED_INPUT_CHANNELS,
     SUPPORTED_INPUT_WIDTHS,
@@ -624,7 +625,7 @@ def initialize_stt(
     joiner = model_dir / "joiner.onnx"
     tokens = model_dir / "tokens.txt"
 
-    for file_path in (encoder, decoder, joiner, tokens):
+    for file_path in (encoder, decoder, joiner, tokens, SHERPA_CPU_CONFIG):
         if not file_path.is_file():
             raise FileNotFoundError(f"Required Sherpa-ONNX model file missing: {file_path!s}")
 
@@ -646,7 +647,7 @@ def initialize_stt(
         sample_rate=SttAudio.TARGET_SAMPLE_RATE,
         feature_dim=80,
         decoding_method="modified_beam_search",
-        provider="cpu",
+        provider=f"cpu:{SHERPA_CPU_CONFIG}",
     )
     _LOGGER.info(
         "Initialized Sherpa-ONNX: duration_ms=%.3f",

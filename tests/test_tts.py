@@ -31,6 +31,7 @@ from tests.helpers import MemoryWriter, make_reader, stream_writer, written_even
 from wyoming_vietnamese.cache import BoundedLruCache
 from wyoming_vietnamese.const import (
     PROGRAM_NAME,
+    SHERPA_CPU_CONFIG,
     TTS_DIR,
     VIETNAMESE_LANGUAGE,
     NghiTtsAudio,
@@ -4058,7 +4059,7 @@ def test_initialize_tts_uses_sherpa_cpu_runtime(
         vits="vits",
         num_threads=4,
         debug=False,
-        provider="cpu",
+        provider=f"cpu:{SHERPA_CPU_CONFIG}",
     )
     tts_config.assert_called_once_with(model="model", max_num_sentences=1)
     offline_tts.assert_called_once_with("config")
@@ -4141,7 +4142,7 @@ def test_initialize_tts_auto_threads(tmp_path: Path, monkeypatch: pytest.MonkeyP
         vits="vits",
         num_threads=3,
         debug=False,
-        provider="cpu",
+        provider=f"cpu:{SHERPA_CPU_CONFIG}",
     )
 
 

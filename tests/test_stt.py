@@ -577,7 +577,12 @@ def test_initialize_stt_passes_runtime_configuration(
     monkeypatch.setitem(sys.modules, "sherpa_onnx", module)
     assert initialize_stt(tmp_path, num_threads=3) is recognizer
     assert from_transducer.call_args.kwargs["num_threads"] == 3
-    assert from_transducer.call_args.kwargs["provider"] == "cpu"
+    provider, config = from_transducer.call_args.kwargs["provider"].split(":", 1)
+    assert provider == "cpu"
+    assert Path(config).read_text(encoding="utf-8").splitlines() == [
+        "SessionConfig.session.intra_op.allow_spinning=0",
+        "SessionConfig.session.inter_op.allow_spinning=0",
+    ]
 
 
 def test_initialize_stt_auto_threads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

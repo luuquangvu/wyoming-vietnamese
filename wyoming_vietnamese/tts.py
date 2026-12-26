@@ -42,6 +42,7 @@ from .const import (
     DEFAULT_TTS_ENGINE,
     NGHITTS_REPO_URL,
     PROGRAM_NAME,
+    SHERPA_CPU_CONFIG,
     VIETNAMESE_LANGUAGE,
     ZEROTTS_REPO_URL,
     NghiTtsAudio,
@@ -3211,6 +3212,7 @@ def initialize_tts(
         ("ONNX model", model_path),
         ("model configuration", config_path),
         ("token table", tokens_path),
+        ("Sherpa-ONNX CPU configuration", SHERPA_CPU_CONFIG),
     ):
         if not path.is_file():
             raise FileNotFoundError(f"Required NghiTTS {label} missing: {path!s}")
@@ -3234,7 +3236,7 @@ def initialize_tts(
                 ),
                 num_threads=threads,
                 debug=False,
-                provider="cpu",
+                provider=f"cpu:{SHERPA_CPU_CONFIG}",
             ),
             max_num_sentences=1,
         )
