@@ -75,7 +75,7 @@ _LOGGER = logging.getLogger(PROGRAM_NAME)
 def configure_process_environment() -> None:
     """Set process-wide environment defaults before initializing native runtimes."""
     os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
-    os.environ.setdefault("GOMP_SPINCOUNT", "1000")
+    os.environ.setdefault("GOMP_SPINCOUNT", "30000")
 
 
 configure_process_environment()

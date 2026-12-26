@@ -1,6 +1,7 @@
 """Constants shared by the Wyoming Vietnamese services."""
 
 from enum import Enum, IntEnum, StrEnum
+from pathlib import Path
 
 DEFAULT_PORT = 10300
 PROGRAM_NAME = "wyoming_vietnamese"
@@ -9,6 +10,7 @@ HUGGINGFACE_BASE_URL = "https://huggingface.co"
 HUGGINGFACE_API_MODELS_URL = f"{HUGGINGFACE_BASE_URL}/api/models"
 
 SHERPA_ONNX_REPO_URL = "https://github.com/k2-fsa/sherpa-onnx"
+SHERPA_CPU_CONFIG = Path(__file__).resolve().parent / "assets" / "sherpa-cpu.conf"
 NGHITTS_REPO_URL = "https://github.com/nghimestudio/nghitts"
 ZEROTTS_REPO_URL = "https://github.com/zeroweight-ai/ZeroTTS"
 ZEROTTS_SOURCE_COMMIT = "319c3e07c8575c1e38617f07c773ec76a780a1f1"

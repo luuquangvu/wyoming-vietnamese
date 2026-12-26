@@ -859,7 +859,7 @@ def test_configure_process_environment_sets_passive(monkeypatch: pytest.MonkeyPa
     monkeypatch.delenv("GOMP_SPINCOUNT", raising=False)
     configure_process_environment()
     assert os.environ.get("OMP_WAIT_POLICY") == "PASSIVE"
-    assert os.environ.get("GOMP_SPINCOUNT") == "1000"
+    assert os.environ.get("GOMP_SPINCOUNT") == "30000"
 
 
 @pytest.mark.parametrize("existing_val", ["ACTIVE", "active", "PASSIVE", "passive", ""])
@@ -869,7 +869,9 @@ def test_configure_process_environment_preserves_existing(
 ) -> None:
     """Test configure_process_environment preserves existing pre-configured OMP_WAIT_POLICY."""
     monkeypatch.setenv("OMP_WAIT_POLICY", existing_val)
+    monkeypatch.setenv("GOMP_SPINCOUNT", "500")
     configure_process_environment()
+    assert os.environ.get("GOMP_SPINCOUNT") == "500"
     assert os.environ.get("OMP_WAIT_POLICY") == existing_val
 
 
