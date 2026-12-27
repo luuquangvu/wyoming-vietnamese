@@ -521,6 +521,23 @@ async def test_signal_scope_during_startup(tmp_path: Path, monkeypatch: pytest.M
     init.assert_called_once()
 
 
+async def test_stop_during_warmup_closes_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late stop must release the engine without starting fallback or serving."""
+    start = _candidate(tmp_path, "ultra")
+    cache = presets.PresetCache(tmp_path / "preset.json", "test", start.quality)
+    stop = threading.Event()
+    engine = Mock()
+    init = Mock(return_value=engine)
+    monkeypatch.setattr("wyoming_vietnamese.__main__._initialize_configured_tts", init)
+    monkeypatch.setattr("wyoming_vietnamese.__main__.warm_up_tts", lambda *_: stop.set())
+    with pytest.raises(presets.CalibrationStoppedError):
+        await _start_tts(start.config, start.paths, 4, start.config.tts_voices, None, cache, stop)
+    init.assert_called_once()
+    engine.close.assert_called_once()
+
+
 def _fake_build(marker: Path, output: socket.socket) -> Path:
     """Hold a compiler descendant open until its process group is killed."""
     with subprocess.Popen(["sleep", "30"], stdout=output.fileno()) as compiler:

@@ -789,6 +789,9 @@ async def _load_selection(
             zerotts_resolution=getattr(candidate.paths, "zerotts_resolution", None),
         )
         await _warm_up_tts_safely(engine, voices, config.tts_engine)
+        if stop.is_set():
+            await asyncio.to_thread(engine.close)
+            raise CalibrationStoppedError
         return engine
 
     chosen = selection.selected
