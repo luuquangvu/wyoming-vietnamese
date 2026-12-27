@@ -7,8 +7,10 @@ import io
 import logging
 import os
 import signal
+import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -53,6 +55,7 @@ from wyoming_vietnamese.const import (
     TtsEngine,
     ZeroTtsEnv,
     ZeroTtsFile,
+    ZeroTtsQuality,
     ZeroTtsVariant,
 )
 from wyoming_vietnamese.cpu import resolve_cpu_threads
@@ -995,6 +998,9 @@ async def test_run_server_starts_zerotts_engine(
     server = FakeServer()
     tts = ClosableTTS()
     warm_up = Mock()
+    monkeypatch.setattr(
+        "wyoming_vietnamese.zerotts_preset.initial_preset", lambda *_: ZeroTtsQuality.ULTRA
+    )
     init_zerotts = Mock(return_value=tts)
     init_nghitts = Mock(return_value=tts)
     download = Mock(return_value={STT_DIR: tmp_path / STT_DIR, TTS_DIR: tmp_path / TTS_DIR})
@@ -1041,22 +1047,22 @@ async def test_run_server_starts_zerotts_engine(
         offline=False,
         tts_engine=TtsEngine.ZEROTTS,
         stt_engine=SttEngine.ZIPFORMER,
-        zerotts_quant="auto",
+        zerotts_quant=ZeroTtsFile.Q8_0_GGUF_MODEL,
     )
     init_zerotts.assert_called_once_with(
         tmp_path / TTS_DIR,
         (DEFAULT_ZEROTTS_VOICE,),
         resolve_cpu_threads(0),
         gguf_path=tmp_path / TTS_DIR / "gguf" / ZeroTtsFile.DEFAULT_GGUF_MODEL,
-        max_codebooks=config.zerotts_max_codebooks,
+        max_codebooks=16,
     )
     init_nghitts.assert_not_called()
     warm_up.assert_called_once_with(tts, (DEFAULT_ZEROTTS_VOICE,), TtsEngine.ZEROTTS)
     get_tts_info_mock.assert_called_once_with(
         (DEFAULT_ZEROTTS_VOICE,),
         engine=TtsEngine.ZEROTTS,
-        zerotts_model_name="auto",
-        zerotts_quality="auto",
+        zerotts_model_name=ZeroTtsFile.Q8_0_GGUF_MODEL,
+        zerotts_quality="ultra",
     )
 
 
@@ -1134,6 +1140,64 @@ async def test_run_server_binds_prepared_local_voice_embedding(
     assert local_voice.embedding == embedding.tobytes()
 
 
+async def test_auto_calibration_precedes_listener_and_is_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No client can connect during calibration; a restart uses the recorded preset."""
+    from wyoming_vietnamese import zerotts_engine, zerotts_preset
+    from wyoming_vietnamese.download import ModelDownloadResult
+    from wyoming_vietnamese.tts_model import ZEROTTS_Q4_MODEL
+
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    resolution = ZeroTtsModelResolution(
+        ZEROTTS_Q4_MODEL, tmp_path / ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
+    )
+    paths = ModelDownloadResult(
+        tmp_path / STT_DIR, tmp_path / TTS_DIR, zerotts_resolution=resolution
+    )
+
+    def measure(
+        engine: ClosableTTS, current: ZeroTtsQuality, previous: ZeroTtsQuality | None
+    ) -> ZeroTtsQuality:
+        """Hold the worker until the listener creation check completes."""
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(10):
+            raise TimeoutError
+        return ZeroTtsQuality.BALANCED
+
+    probe = Mock(side_effect=measure)
+    monkeypatch.setattr(
+        "wyoming_vietnamese.zerotts_preset.initial_preset", lambda *_: ZeroTtsQuality.BALANCED
+    )
+    monkeypatch.setattr(zerotts_preset, "benchmark", probe)
+    session = Mock(return_value=nullcontext(Mock(int8=True)))
+    monkeypatch.setattr(zerotts_preset, "_session", session)
+    monkeypatch.setattr(zerotts_engine, "ZeroTtsGgmlEngine", ClosableTTS)
+    monkeypatch.setattr(ClosableTTS, "max_codebooks", 14, raising=False)
+    monkeypatch.setattr(ClosableTTS, "codec_int8", True, raising=False)
+    monkeypatch.setattr(ClosableTTS, "gguf_path", resolution.gguf_path, raising=False)
+    startup = asyncio.create_task(_run_configured_zerotts_server(tmp_path, monkeypatch, paths))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        listener = AsyncServer.from_uri
+        assert isinstance(listener, Mock)
+        listener.assert_not_called()
+    finally:
+        release.set()
+        server, *_ = await startup
+    assert server.factory is not None
+    for quality, depth in (("ultra", 16), ("auto", 14)):
+        _, _, init, download, _ = await _run_configured_zerotts_server(
+            tmp_path, monkeypatch, paths, {"ZEROTTS_QUALITY": quality}
+        )
+        assert init.call_args.kwargs["max_codebooks"] == depth
+        expected = ZeroTtsFile.Q8_0_GGUF_MODEL if depth == 16 else ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
+        assert download.call_args.kwargs["zerotts_quant"] == expected
+    probe.assert_called_once()
+
+
 async def test_run_server_forwards_custom_zerotts_model_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1170,10 +1234,10 @@ async def test_run_server_auto_selects_zerotts_q4_on_edge_processor(
 ) -> None:
     """Test run server auto-selects Q4-Hybrid model on edge CPU architectures when unset."""
     download_ret = {STT_DIR: tmp_path / STT_DIR, TTS_DIR: tmp_path / TTS_DIR}
-    monkeypatch.setattr(
-        "wyoming_vietnamese.tts_model.detect_cpu_variant", lambda: ZeroTtsVariant.SSE4
-    )
-    _server, _tts, init_zerotts, _download, config = await _run_configured_zerotts_server(
+    resources = DeviceResources(4, None, None, DeviceTier.WEAK, "x86_64", ZeroTtsVariant.SSE4, True)
+    monkeypatch.setattr(main_module, "detect_device_resources", lambda: resources)
+    monkeypatch.setattr(main_module, "resolve_cpu_threads", lambda _: 4)
+    _server, _tts, init_zerotts, _download, _config = await _run_configured_zerotts_server(
         tmp_path,
         monkeypatch,
         download_ret,
@@ -1181,9 +1245,9 @@ async def test_run_server_auto_selects_zerotts_q4_on_edge_processor(
     init_zerotts.assert_called_once_with(
         tmp_path / TTS_DIR,
         (DEFAULT_ZEROTTS_VOICE,),
-        resolve_cpu_threads(0),
+        4,
         gguf_path=tmp_path / TTS_DIR / "gguf" / ZeroTtsFile.Q4_HYBRID_GGUF_MODEL,
-        max_codebooks=config.zerotts_max_codebooks,
+        max_codebooks=12,
     )
 
 
@@ -1207,6 +1271,7 @@ async def test_run_server_incorporates_zerotts_resolution_in_cache_namespace(
         tmp_path,
         monkeypatch,
         download_result,
+        env_overrides={"ZEROTTS_QUALITY": "balanced"},
     )
     init_zerotts.assert_called_once_with(
         tmp_path / TTS_DIR,

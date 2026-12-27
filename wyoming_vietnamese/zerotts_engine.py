@@ -765,10 +765,15 @@ def _build_zerotts_ggml_lib(
         raise RuntimeError("ZeroTTS build script tools/build_zerotts.py not found") from import_err
 
 
+class ZeroTtsBuildRequiredError(RuntimeError):
+    """No loadable runtime was found in a process that cannot own a build."""
+
+
 def resolve_zerotts_ggml_lib(
     custom_lib_path: Path | None = None,
     *,
     build_dir: Path | None = None,
+    allow_build: bool = True,
 ) -> ctypes.CDLL:
     """Load the ZeroTTS GGML library, building it locally if no candidate exists.
 
@@ -777,6 +782,7 @@ def resolve_zerotts_ggml_lib(
             and default locations.
         build_dir: Optional directory to search and build the GGML library in. The
             production default remains ``<repository>/lib``.
+        allow_build: Delegate compilation to the supervisor when false.
 
     Returns:
         Loaded ctypes.CDLL instance with configured argument and return types.
@@ -814,6 +820,8 @@ def resolve_zerotts_ggml_lib(
             )
 
     if loaded_lib is None:
+        if not allow_build:
+            raise ZeroTtsBuildRequiredError("No loadable ZeroTTS library") from last_error
         if last_error is not None:
             _LOGGER.warning(
                 "Failed to load candidate ZeroTTS library from %s: %s; falling back to local build",
@@ -998,6 +1006,7 @@ class ZeroTtsGgmlEngine:
         seed: int = 1234,
         codec_int8: bool | None = None,
         max_codebooks: int | None = None,
+        runtime: ctypes.CDLL | None = None,
     ) -> None:
         """Initialize the ZeroTTS GGML engine from local weights and configurations.
 
@@ -1010,6 +1019,7 @@ class ZeroTtsGgmlEngine:
             seed: Default random generator seed for deterministic frame sampling.
             codec_int8: Optional override for MOSS neural codec INT8 precision.
             max_codebooks: Optional upper bound on generated acoustic codebooks.
+            runtime: Preloaded native library for isolated calibration.
 
         Raises:
             ValueError: If no voice is configured.
@@ -1047,7 +1057,7 @@ class ZeroTtsGgmlEngine:
         self._lease = _ContextLease()
         self._timing_baseline: _ZeroTtsTimings | None = None
 
-        self._lib = resolve_zerotts_ggml_lib(custom_lib_path)
+        self._lib = runtime if runtime is not None else resolve_zerotts_ggml_lib(custom_lib_path)
         self._ctx = self._lib.zerotts_init_from_file(
             str(self.gguf_path.resolve()).encode("utf-8"),
             self.threads,
@@ -1497,6 +1507,19 @@ class ZeroTtsGgmlEngine:
             raise SynthesisOutputLimitError(
                 f"ZeroTTS output reached the {max_frames}-frame engine limit before end-of-audio"
             )
+
+    def set_startup_codebooks(self, count: int) -> None:
+        """Set the native and codec depth together between startup probes."""
+        if not ZeroTtsCodebook.MIN <= count <= self.num_codebooks:
+            raise ValueError("Invalid ZeroTTS codebook count")
+        with self._busy_lock:
+            if self._ctx is None or self._shutting_down or self._busy_owner is not None:
+                raise RuntimeError("ZeroTTS context unavailable for calibration")
+            if self.max_codebooks != count:
+                if not hasattr(self._lib, "zerotts_set_max_codebooks"):
+                    raise RuntimeError("ZeroTTS library cannot change codebook count")
+                self._lib.zerotts_set_max_codebooks(self._ctx, count)
+                self.max_codebooks = count
 
     def infer_stream(
         self,

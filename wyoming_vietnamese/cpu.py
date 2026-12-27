@@ -214,14 +214,14 @@ def get_supported_variants_for_host() -> list[str]:
     return [ZeroTtsVariant.COMPAT]
 
 
-def _read_cgroup_v2_quota(cgroup_dir: Path) -> int | None:
+def _read_cgroup_v2_quota(cgroup_dir: Path) -> float | None:
     """Read and calculate CPU quota from a cgroup v2 directory.
 
     Args:
         cgroup_dir: Directory containing 'cpu.max'.
 
     Returns:
-        Integer CPU limit if active and positive, or None.
+        Fractional CPU limit if active and positive, or None.
     """
     cpu_max_file = cgroup_dir / "cpu.max"
     if not cpu_max_file.is_file():
@@ -241,17 +241,17 @@ def _read_cgroup_v2_quota(cgroup_dir: Path) -> int | None:
         period = int(period_str)
     except ValueError:
         return None
-    return math.ceil(quota / period) if quota > 0 and period > 0 else None
+    return quota / period if quota > 0 and period > 0 else None
 
 
-def _read_cgroup_v1_quota(cgroup_dir: Path) -> int | None:
+def _read_cgroup_v1_quota(cgroup_dir: Path) -> float | None:
     """Read and calculate CPU quota from a cgroup v1 directory.
 
     Args:
         cgroup_dir: Directory containing 'cpu.cfs_quota_us' and 'cpu.cfs_period_us'.
 
     Returns:
-        Integer CPU limit if active and positive, or None.
+        Fractional CPU limit if active and positive, or None.
     """
     quota_file = cgroup_dir / "cpu.cfs_quota_us"
     period_file = cgroup_dir / "cpu.cfs_period_us"
@@ -265,7 +265,7 @@ def _read_cgroup_v1_quota(cgroup_dir: Path) -> int | None:
     except OSError, ValueError:
         return None
     if quota > 0 and period > 0:
-        return math.ceil(quota / period)
+        return quota / period
     return None
 
 
@@ -301,10 +301,10 @@ def _parse_proc_cgroup_paths(proc_cgroup: Path) -> tuple[list[str], list[str]]:
 
 
 def _collect_hierarchy_quotas(
-    reader: Callable[[Path], int | None],
+    reader: Callable[[Path], float | None],
     root: Path,
     relative_paths: list[str],
-) -> list[int]:
+) -> list[float]:
     """Collect all active quotas along relative paths from leaf up to root.
 
     Args:
@@ -313,9 +313,9 @@ def _collect_hierarchy_quotas(
         relative_paths: Relative cgroup paths to inspect from leaf to parent.
 
     Returns:
-        List of detected integer CPU quotas.
+        List of detected CPU quotas.
     """
-    quotas: list[int] = []
+    quotas: list[float] = []
     for rel_path in relative_paths:
         curr = root / rel_path
         while curr != root and curr.is_relative_to(root):
@@ -326,7 +326,7 @@ def _collect_hierarchy_quotas(
     return quotas
 
 
-def _find_cgroup_v2_quota(cgroup_root: Path, cgroup_paths: list[str]) -> int | None:
+def _find_cgroup_v2_quota(cgroup_root: Path, cgroup_paths: list[str]) -> float | None:
     """Find active cgroup v2 quotas along process hierarchy paths and return minimum.
 
     Args:
@@ -334,13 +334,13 @@ def _find_cgroup_v2_quota(cgroup_root: Path, cgroup_paths: list[str]) -> int | N
         cgroup_paths: Relative cgroup paths to inspect from leaf to parent.
 
     Returns:
-        Minimum integer CPU limit if active and positive, or None.
+        Minimum CPU limit if active and positive, or None.
     """
     quotas = _collect_hierarchy_quotas(_read_cgroup_v2_quota, cgroup_root, cgroup_paths)
     return min(quotas, default=None)
 
 
-def _find_cgroup_v1_quota(cgroup_root: Path, cgroup_v1_paths: list[str]) -> int | None:
+def _find_cgroup_v1_quota(cgroup_root: Path, cgroup_v1_paths: list[str]) -> float | None:
     """Find active cgroup v1 quotas along process hierarchy paths and return minimum.
 
     Args:
@@ -348,9 +348,9 @@ def _find_cgroup_v1_quota(cgroup_root: Path, cgroup_v1_paths: list[str]) -> int 
         cgroup_v1_paths: Relative cgroup paths for cpu controller.
 
     Returns:
-        Minimum integer CPU limit if active and positive, or None.
+        Minimum CPU limit if active and positive, or None.
     """
-    quotas: list[int] = []
+    quotas: list[float] = []
     for candidate_dir in (cgroup_root / "cpu", cgroup_root / "cpu,cpuacct"):
         if not candidate_dir.is_dir():
             continue
@@ -362,7 +362,7 @@ def _find_cgroup_v1_quota(cgroup_root: Path, cgroup_v1_paths: list[str]) -> int 
     return min(quotas, default=None)
 
 
-def _cpu_count_cgroup() -> int | None:
+def cpu_bandwidth_quota() -> float | None:
     """Return CPU count limit imposed by cgroup bandwidth quotas (CFS), if any.
 
     Checks:
@@ -370,7 +370,7 @@ def _cpu_count_cgroup() -> int | None:
     - Cgroup v1 (`cpu.cfs_quota_us` and `cpu.cfs_period_us`) at root and current process cgroup
 
     Returns:
-        Minimum integer CPU limit across active cgroups, or None.
+        Minimum CPU limit across active cgroups, before rounding to whole workers.
     """
     if sys.platform != "linux":
         return None
@@ -379,7 +379,7 @@ def _cpu_count_cgroup() -> int | None:
     if not cgroup_root.is_dir():
         return None
 
-    quotas: list[int] = []
+    quotas: list[float] = []
     if (root_v2 := _read_cgroup_v2_quota(cgroup_root)) is not None:
         quotas.append(root_v2)
 
@@ -391,6 +391,12 @@ def _cpu_count_cgroup() -> int | None:
         quotas.append(quota_v1)
 
     return min(quotas, default=None)
+
+
+def _cpu_count_cgroup() -> int | None:
+    """Round bandwidth up only when computing the integer worker budget."""
+    quota = cpu_bandwidth_quota()
+    return math.ceil(quota) if quota is not None else None
 
 
 def _cpu_count_affinity_set() -> set[int] | None:

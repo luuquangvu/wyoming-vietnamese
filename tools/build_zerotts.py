@@ -520,6 +520,7 @@ def _compile_libraries(
     variant: str = ZeroTtsVariant.COMPAT,
     native: bool = False,
     commit: str = ZEROTTS_SOURCE_COMMIT,
+    supervised: bool = False,
 ) -> None:
     """Build GGML vendor dependencies and compile libzerotts.so into staging directory.
 
@@ -530,6 +531,7 @@ def _compile_libraries(
         native: Whether to optimize for host processor architecture (native=True)
             or target a portable instruction set baseline (native=False).
         commit: Target Git commit hash to checkout and compile against.
+        supervised: Keep CMake in the dedicated group owned by the startup supervisor.
     """
     _validate_local_source(commit)
     actual_variant = ZeroTtsVariant.NATIVE if native else variant
@@ -556,10 +558,14 @@ def _compile_libraries(
         timeout=_CMAKE_CONFIGURE_TIMEOUT_SECONDS,
     )
     jobs = str(min(os.cpu_count() or 4, 8))
-    _run_cmake_build(
-        ["cmake", "--build", str(cmake_build_dir), f"-j{jobs}"],
-        timeout=_CMAKE_BUILD_TIMEOUT_SECONDS,
-    )
+    build_cmd = ["cmake", "--build", str(cmake_build_dir), f"-j{jobs}"]
+    if supervised:
+        # The supervisor kills the entire group on cancellation or build failure.
+        subprocess.run(
+            build_cmd, check=True, capture_output=True, timeout=_CMAKE_BUILD_TIMEOUT_SECONDS
+        )
+    else:
+        _run_cmake_build(build_cmd, timeout=_CMAKE_BUILD_TIMEOUT_SECONDS)
 
     cpp_source = clone_dest / "cpp" / "src" / _ZEROTTS_CPP_FILENAME
     cpp_source.parent.mkdir(parents=True, exist_ok=True)
@@ -829,6 +835,7 @@ def build_zerotts_ggml_lib(
     variant: str = ZeroTtsVariant.COMPAT,
     native: bool = False,
     publish_subdir: bool = False,
+    supervised: bool = False,
 ) -> Path:
     """Build the ZeroTTS GGML shared library from upstream source pinned to a commit.
 
@@ -840,6 +847,7 @@ def build_zerotts_ggml_lib(
             'avx2', 'avx512', 'arm_dotprod', 'native').
         native: Whether to optimize for host processor architecture instead of portable baseline.
         publish_subdir: Whether to publish into a variant-named subdirectory under target_dir.
+        supervised: Run all compilers in the startup supervisor's dedicated process group.
 
     Returns:
         Path to the compiled libzerotts.so file.
@@ -876,7 +884,12 @@ def build_zerotts_ggml_lib(
         )
         _checkout_repo(clone_dest, repo_url, commit)
         _compile_libraries(
-            clone_dest, staging_dir, variant=actual_variant, native=native, commit=commit
+            clone_dest,
+            staging_dir,
+            variant=actual_variant,
+            native=native,
+            commit=commit,
+            supervised=supervised,
         )
 
         staged_candidate = staging_dir / ZeroTtsFile.LIBZEROTTS_SO

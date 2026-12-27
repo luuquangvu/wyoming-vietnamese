@@ -113,7 +113,9 @@ class ZeroTtsQuality(StrEnum):
     """Quality tiers for ZeroTTS speech synthesis."""
 
     AUTO = "auto"
+    ULTRA = "ultra"
     HIGH = "high"
+    BALANCED = "balanced"
     MEDIUM = "medium"
     LOW = "low"
 
@@ -123,6 +125,7 @@ class ZeroTtsCodebook(IntEnum):
 
     DEFAULT = 16
     HIGH = 16
+    BALANCED = 14
     MEDIUM = 12
     LOW = 10
     MIN = 4

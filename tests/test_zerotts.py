@@ -896,6 +896,26 @@ def _setup_engine_fixture(
     return engine, fake_cdll, fake_stream_decoder, fake_tokenizer
 
 
+def test_startup_depth_sync_and_rollback(tmp_path: Path) -> None:
+    """The native generator and Python decoder must change together only while idle."""
+    engine, lib, _, _ = _setup_engine_fixture(tmp_path, max_codebooks=6)
+    try:
+        lib.zerotts_set_max_codebooks.reset_mock()
+        engine._busy_owner = object()
+        with pytest.raises(RuntimeError, match="unavailable"):
+            engine.set_startup_codebooks(8)
+        engine._busy_owner = None
+        lib.zerotts_set_max_codebooks.assert_not_called()
+        for count in (8, 6):
+            engine.set_startup_codebooks(count)
+            lib.zerotts_set_max_codebooks.assert_called_with(engine._ctx, count)
+            assert engine.max_codebooks == count
+        with pytest.raises(ValueError, match="Invalid"):
+            engine.set_startup_codebooks(9)
+    finally:
+        engine.close()
+
+
 def _pin_pipeline_threads(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin the resolved CPU budget to two so pipelining stays enabled on any host."""
 

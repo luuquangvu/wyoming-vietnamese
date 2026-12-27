@@ -1616,8 +1616,9 @@ def test_download_models_zerotts_quality_env_selection(
         lambda quant, **kw: q4_spec if quant and ("q4" in quant or "hybrid" in quant) else tts_spec,
     )
 
-    # ZEROTTS_QUALITY="high" downloads Q8 model
-    monkeypatch.setenv(ZeroTtsEnv.QUALITY, "high")
+    # Only ultra downloads Q8.
+    monkeypatch.setenv(ZeroTtsEnv.MODEL, "auto")
+    monkeypatch.setenv(ZeroTtsEnv.QUALITY, "ultra")
     paths_high, _ = _execute_zerotts_download(
         tmp_path / "run_high", monkeypatch, stt, tts_snapshot, test_voice
     )
@@ -1625,6 +1626,7 @@ def test_download_models_zerotts_quality_env_selection(
     assert paths_high.zerotts_resolution.spec is tts_spec
 
     # ZEROTTS_QUALITY="medium" downloads Q4-Hybrid model
+    monkeypatch.setenv(ZeroTtsEnv.MODEL, "default")
     monkeypatch.setenv(ZeroTtsEnv.QUALITY, "medium")
     paths_med, _ = _execute_zerotts_download(
         tmp_path / "run_med", monkeypatch, stt, tts_snapshot, test_voice

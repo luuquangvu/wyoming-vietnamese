@@ -223,15 +223,15 @@ def _get_tts_voices(
 
 
 def _get_zerotts_quality(environ: Mapping[str, str]) -> str:
-    """Read and validate the ZeroTTS quality tier (auto, high, medium, low)."""
+    """Read and validate the ZeroTTS quality tier."""
     raw_val = environ.get(ZeroTtsEnv.QUALITY, ZeroTtsQuality.AUTO).strip().lower()
     if not raw_val or raw_val == ZeroTtsQuality.AUTO:
         return ZeroTtsQuality.AUTO
-    if raw_val in (ZeroTtsQuality.HIGH, ZeroTtsQuality.MEDIUM, ZeroTtsQuality.LOW):
+    if raw_val in ZeroTtsQuality:
         return raw_val
     raise ValueError(
         f"{ZeroTtsEnv.QUALITY} is invalid: {raw_val!r}. "
-        "Expected 'auto', 'high', 'medium', or 'low'."
+        f"Expected one of: {', '.join(ZeroTtsQuality)}."
     )
 
 
@@ -242,7 +242,8 @@ def _get_zerotts_model(
     """Read and validate the ZeroTTS model filename, quality tier default, or auto-selector."""
     if raw_value := environ.get(ZeroTtsEnv.MODEL, "").strip():
         normalized = normalize_zerotts_model(raw_value, preserve_auto=True)
-        return normalized or DEFAULT_ZEROTTS_AUTO
+        if normalized and normalized != DEFAULT_ZEROTTS_AUTO:
+            return normalized
     return resolve_quality_zerotts_model(quality)
 
 
@@ -298,6 +299,7 @@ class ServerConfig:
     zerotts_model: str = DEFAULT_ZEROTTS_AUTO
     zerotts_max_codebooks: int | None = None
     zerotts_quality: str = ZeroTtsQuality.AUTO
+    zerotts_codebooks_explicit: bool = False
     max_tts_stream_seconds: float = DEFAULT_MAX_TTS_STREAM_SECONDS
 
     @classmethod
@@ -408,6 +410,7 @@ class ServerConfig:
             ),
             tts_cache_enabled=get_env_bool("TTS_CACHE_ENABLED", True, env),
             zerotts_quality=zerotts_quality,
+            zerotts_codebooks_explicit=bool(env.get(ZeroTtsEnv.MAX_CODEBOOKS, "").strip()),
             zerotts_model=zerotts_model,
             zerotts_max_codebooks=_get_zerotts_max_codebooks(
                 env, quality=zerotts_quality, is_edge=is_zerotts_edge_variant()

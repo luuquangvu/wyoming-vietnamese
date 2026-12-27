@@ -31,6 +31,7 @@ from wyoming_vietnamese.cpu import (
     _read_cgroup_v2_quota,
     available_cpu_count,
     available_physical_cpu_count,
+    cpu_bandwidth_quota,
     resolve_cpu_threads,
 )
 
@@ -49,7 +50,7 @@ def test_read_cgroup_v2_quota(tmp_path: Path) -> None:
     for content, expected in [
         ("max 100000\n", None),
         ("200000 100000\n", 2),
-        ("150000 100000\n", 2),
+        ("150000 100000\n", 1.5),
         ("invalid\n", None),
         ("not_a_number 100000\n", None),
         ("-1 100000\n", None),
@@ -170,6 +171,9 @@ def test_cpu_count_cgroup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
             else Path(*p)
         ),
     )
+    assert _cpu_count_cgroup() == 2
+    (child / "cpu.max").write_text("110000 100000\n", encoding="utf-8")
+    assert cpu_bandwidth_quota() == 1.1
     assert _cpu_count_cgroup() == 2
 
 
