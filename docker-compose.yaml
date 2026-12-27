@@ -13,7 +13,7 @@ services:
       WYOMING_PORT: 10300
       STT_ENGINE: "zipformer" # "zipformer" (Zipformer 30M RNNT) or "gipformer" (Gipformer 1.5 68M RNNT)
       TTS_ENGINE: "nghitts" # "nghitts" (NghiTTS / VITS) or "zerotts" (ZeroTTS / GGUF)
-      # ZEROTTS_QUALITY: "auto" # Benchmark once and save, or set ultra, high, balanced, medium, low
+      # ZEROTTS_QUALITY: "auto" # Benchmark and cache the result, or set ultra, high, balanced, medium, low
       # Compatible TTS_VOICE examples by engine (first voice is default):
       # - nghitts: "ngoc-huyen-moi, duy-onyx-moi, thanh-phuong-viettel, ngoc-ngan, mai-phuong"
       # - zerotts: "maichi, baotrang, giahuy, hamy, huuduc"

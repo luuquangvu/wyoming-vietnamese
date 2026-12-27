@@ -374,9 +374,11 @@ def test_server_config_zerotts_quality() -> None:
     assert config_auto.zerotts_quality == ZeroTtsQuality.AUTO
 
     ultra = ServerConfig.from_env({ZeroTtsEnv.QUALITY: "ultra"})
+    assert ultra.zerotts_quality == ZeroTtsQuality.ULTRA
     assert ultra.zerotts_model == ZeroTtsFile.Q8_0_GGUF_MODEL
     assert ultra.zerotts_max_codebooks == 16
     balanced = ServerConfig.from_env({ZeroTtsEnv.QUALITY: "balanced"})
+    assert balanced.zerotts_quality == ZeroTtsQuality.BALANCED
     assert balanced.zerotts_model == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
     assert balanced.zerotts_max_codebooks == 14
     for preset in (ultra, balanced):

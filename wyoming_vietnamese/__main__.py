@@ -645,7 +645,7 @@ def _create_server_handler_factory(
 
 def _register_shutdown_signals(
     loop: asyncio.AbstractEventLoop,
-    shutdown_event: asyncio.Event,
+    shutdown_event: asyncio.Event | threading.Event,
 ) -> list[signal.Signals]:
     """Register SIGINT/SIGTERM handlers to trigger graceful shutdown event.
 
@@ -741,23 +741,13 @@ async def _shutdown_server(
     _LOGGER.info("Wyoming services stopped")
 
 
-async def _start_tts(
-    config: ServerConfig,
-    paths: ModelDownloadResult,
-    threads: int,
-    voices: tuple[NghiTtsVoiceSpec | ZeroTtsVoiceSpec, ...],
-    max_loaded: int | None,
-    calibration: PresetCache | None,
-    cancel: threading.Event | None = None,
-) -> tuple[ServerConfig, TTSEngine, ZeroTtsModelResolution | None]:
-    """Warm up and finish any required calibration before creating the listener."""
-    start = Candidate(config, paths)
-    selection = Selection(start)
-    stop = cancel or threading.Event()
-    download = partial(download_for_calibration, stop=stop)
-
-    async def run_startup[T](operation: Callable[[], T]) -> T:
-        """Wait for process cleanup on cancellation, including recovery downloads."""
+async def _run_startup[T](
+    operation: Callable[[], T], stop: threading.Event, manage_signals: bool
+) -> T:
+    """Intercept signals only while a supervised job needs cancellation and cleanup."""
+    loop = asyncio.get_running_loop()
+    signals = _register_shutdown_signals(loop, stop) if manage_signals else []
+    try:
         task = asyncio.create_task(asyncio.to_thread(operation))
         try:
             result = await asyncio.shield(task)
@@ -768,14 +758,27 @@ async def _start_tts(
         if stop.is_set():
             raise CalibrationStoppedError
         return result
+    finally:
+        for signum in signals:
+            loop.remove_signal_handler(signum)
 
-    if calibration is not None and getattr(paths, "zerotts_resolution", None) is not None:
-        selection = await run_startup(
-            partial(select_preset, start, threads, calibration, download, stop)
-        )
+
+async def _load_selection(
+    selection: Selection,
+    threads: int,
+    voices: tuple[NghiTtsVoiceSpec | ZeroTtsVoiceSpec, ...],
+    max_loaded: int | None,
+    calibration: PresetCache | None,
+    stop: threading.Event,
+    manage_signals: bool,
+) -> tuple[Candidate, TTSEngine]:
+    """Warm the serving engine, recovering with a verified fallback if necessary."""
+    config = selection.selected.config
 
     async def load(candidate: Candidate) -> TTSEngine:
         """Load only the serving engine, after the calibration process has exited."""
+        if stop.is_set():
+            raise CalibrationStoppedError
         engine = _initialize_configured_tts(
             candidate.config,
             candidate.paths[TTS_DIR],
@@ -789,9 +792,10 @@ async def _start_tts(
         return engine
 
     chosen = selection.selected
-    engine: TTSEngine | None = None
     try:
-        engine = await load(chosen)
+        return chosen, await load(chosen)
+    except CalibrationStoppedError:
+        raise
     except Exception:
         if calibration is None:
             raise
@@ -802,51 +806,82 @@ async def _start_tts(
             and (selection.persist or calibration.saved == ZeroTtsQuality.ULTRA)
         ):
             high = with_preset(config, ZeroTtsQuality.HIGH)
-            fallback = Candidate(high, await run_startup(partial(download, high)))
+            paths = await _run_startup(
+                partial(download_for_calibration, high, stop=stop), stop, manage_signals
+            )
+            fallback = Candidate(high, paths)
             if not fallback.matches():
                 raise
         # A worker-verified fallback may be a custom Q8 depth on an offline host.
         if fallback is None:
             raise
         _LOGGER.warning("ZeroTTS startup failed; restoring %s", fallback.quality, exc_info=True)
-        chosen = fallback
-    if engine is None:
-        # Leave the exception scope before loading so no traceback holds the old codec.
-        engine = await load(chosen)
+    # Leave the exception scope so no traceback holds the old codec.
+    return fallback, await load(fallback)
 
-    effective = chosen.config
+
+async def _start_tts(
+    config: ServerConfig,
+    paths: ModelDownloadResult,
+    threads: int,
+    voices: tuple[NghiTtsVoiceSpec | ZeroTtsVoiceSpec, ...],
+    max_loaded: int | None,
+    calibration: PresetCache | None,
+    cancel: threading.Event | None = None,
+    *,
+    manage_signals: bool = False,
+) -> tuple[ServerConfig, TTSEngine, ZeroTtsModelResolution | None]:
+    """Warm up and finish any required calibration before creating the listener."""
+    start = Candidate(config, paths)
+    selection = Selection(start)
+    stop = cancel or threading.Event()
+    download = partial(download_for_calibration, stop=stop)
+
+    if calibration is not None and getattr(paths, "zerotts_resolution", None) is not None:
+        selection = await _run_startup(
+            partial(select_preset, start, threads, calibration, download, stop),
+            stop,
+            manage_signals,
+        )
+
+    chosen, engine = await _load_selection(
+        selection, threads, voices, max_loaded, calibration, stop, manage_signals
+    )
     resolution = getattr(chosen.paths, "zerotts_resolution", None)
-    if config.tts_engine == TtsEngine.ZEROTTS and resolution is not None:
-        from .zerotts_engine import ZeroTtsGgmlEngine
+    if config.tts_engine != TtsEngine.ZEROTTS or resolution is None:
+        return chosen.config, engine, resolution
+    from .zerotts_engine import ZeroTtsGgmlEngine
 
-        if isinstance(engine, ZeroTtsGgmlEngine):
-            effective = chosen.effective_config(engine)
-            actual = effective.zerotts_quality
-            if actual != chosen.config.zerotts_quality:
-                _LOGGER.warning("ZeroTTS effective preset differs from requested: %s", actual)
-                if (
-                    calibration is not None
-                    and calibration.saved == chosen.quality
-                    and chosen.matches()
-                    and engine.codec_int8 != (chosen.quality != ZeroTtsQuality.ULTRA)
-                ):
-                    # The saved measurements no longer describe the available decoder.
-                    await asyncio.to_thread(engine.close)
-                    del engine
-                    _LOGGER.info("ZeroTTS codec changed; benchmarking available presets")
-                    return await _start_tts(
-                        config,
-                        paths,
-                        threads,
-                        voices,
-                        max_loaded,
-                        replace(calibration, saved=None),
-                        cancel,
-                    )
-            elif calibration is not None:
-                if selection.persist and chosen is selection.selected:
-                    calibration.save(chosen.quality)
-                _LOGGER.info("ZeroTTS auto selected preset: %s", actual)
+    if not isinstance(engine, ZeroTtsGgmlEngine):
+        return chosen.config, engine, resolution
+    effective = chosen.effective_config(engine)
+    actual = effective.zerotts_quality
+    if actual != chosen.config.zerotts_quality:
+        _LOGGER.warning("ZeroTTS effective preset differs from requested: %s", actual)
+        if (
+            calibration is not None
+            and calibration.saved == chosen.quality
+            and chosen.matches()
+            and engine.codec_int8 != (chosen.quality != ZeroTtsQuality.ULTRA)
+        ):
+            # The saved measurements no longer describe the available decoder.
+            await asyncio.to_thread(engine.close)
+            del engine
+            _LOGGER.info("ZeroTTS codec changed; benchmarking available presets")
+            return await _start_tts(
+                config,
+                paths,
+                threads,
+                voices,
+                max_loaded,
+                replace(calibration, saved=None),
+                stop,
+                manage_signals=manage_signals,
+            )
+    elif calibration is not None:
+        if selection.persist and chosen is selection.selected:
+            calibration.save(chosen.quality)
+        _LOGGER.info("ZeroTTS auto selected preset: %s", actual)
     return effective, engine, resolution
 
 
@@ -915,15 +950,6 @@ async def run_server(
 
     _LOGGER.info("Initializing Text-to-Speech engine (%s)", server_config.tts_engine)
     loop = asyncio.get_running_loop()
-    cancel = threading.Event()
-    startup_signals: list[signal.Signals] = []
-    if calibration is not None and stop_event is None:
-        for signum in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(signum, cancel.set)
-            except NotImplementedError:
-                break
-            startup_signals.append(signum)
     try:
         server_config, tts_engine, zerotts_resolution = await _start_tts(
             server_config,
@@ -932,16 +958,10 @@ async def run_server(
             active_voices,
             resources.max_tts_voices,
             calibration,
-            cancel,
+            manage_signals=stop_event is None,
         )
     except CalibrationStoppedError:
         _LOGGER.info("ZeroTTS calibration cancelled before listener startup")
-        return
-    finally:
-        for signum in startup_signals:
-            loop.remove_signal_handler(signum)
-    if cancel.is_set():
-        await asyncio.to_thread(tts_engine.close)
         return
     zerotts_model_name = (
         zerotts_resolution.gguf_path.name

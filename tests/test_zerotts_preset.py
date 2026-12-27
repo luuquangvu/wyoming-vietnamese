@@ -4,6 +4,7 @@ import asyncio
 import logging
 import multiprocessing
 import os
+import signal
 import socket
 import subprocess
 import threading
@@ -63,6 +64,9 @@ def test_cache_validation_and_overrides(
     assert changed.saved is None
     for override in ({"ZEROTTS_MODEL": "q8_0"}, {"ZEROTTS_MAX_CODEBOOKS": "16"}):
         manual = ServerConfig.from_env(env | override)
+        assert presets.prepare_preset(manual, resources, 4) == (manual, None)
+    for depth in (8, 12, 16):
+        manual = replace(config, zerotts_max_codebooks=depth)
         assert presets.prepare_preset(manual, resources, 4) == (manual, None)
     assert cache.load() == ZeroTtsQuality.MEDIUM
     monkeypatch.setattr(Path, "replace", Mock(side_effect=PermissionError))
@@ -317,6 +321,10 @@ async def test_failed_upgrade_retains_high(
     )
     assert engine is good
     assert config.zerotts_quality == "high"
+    download.assert_called_once()
+    assert download.call_args.args[0].zerotts_quality == "ultra"
+    assert init.call_args.args[0] == high.config
+    assert channel.recv.call_count == (2 if failure in ("init", "warmup", "timeout") else 1)
     assert cache.load() == "low"
     if failure == "warmup":
         bad.close.assert_called_once()
@@ -477,6 +485,42 @@ async def test_cancel_model_transfer(
     assert not cache.path.exists()
 
 
+async def test_signal_scope_during_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Release the calibration signal handlers before blocking native initialization."""
+    start = _candidate(tmp_path, "high")
+    cache = presets.PresetCache(tmp_path / "preset.json", "test", start.quality)
+    loop = asyncio.get_running_loop()
+    add = Mock()
+    remove = Mock()
+    monkeypatch.setattr(loop, "add_signal_handler", add)
+    monkeypatch.setattr(loop, "remove_signal_handler", remove)
+
+    def initialize(*args: object, **kwargs: object) -> Mock:
+        """Check handler lifetime at the point where the event loop can block."""
+        add.assert_any_call(signal.SIGTERM, stop.set)
+        remove.assert_any_call(signal.SIGTERM)
+        return Mock()
+
+    stop = threading.Event()
+    init = Mock(side_effect=initialize)
+    monkeypatch.setattr("wyoming_vietnamese.__main__._initialize_configured_tts", init)
+    monkeypatch.setattr("wyoming_vietnamese.__main__.warm_up_tts", Mock())
+    await _start_tts(
+        start.config,
+        start.paths,
+        4,
+        start.config.tts_voices,
+        None,
+        cache,
+        stop,
+        manage_signals=True,
+    )
+    stop.set()
+    with pytest.raises(presets.CalibrationStoppedError):
+        await _start_tts(start.config, start.paths, 4, start.config.tts_voices, None, None, stop)
+    init.assert_called_once()
+
+
 def _fake_build(marker: Path, output: socket.socket) -> Path:
     """Hold a compiler descendant open until its process group is killed."""
     with subprocess.Popen(["sleep", "30"], stdout=output.fileno()) as compiler:
@@ -495,6 +539,30 @@ def test_build_deadline_kills_descendants(tmp_path: Path) -> None:
         assert marker.exists()
         writer.close()
         reader.settimeout(2)
+        assert reader.recv(1) == b""
+
+
+def _timed_out_build(output: socket.socket) -> Path:
+    """Simulate CMake timing out with a compiler still holding its output open."""
+    subprocess.run(
+        ["sh", "-c", "sleep 30 & echo started; wait"],
+        stdout=output.fileno(),
+        stderr=subprocess.PIPE,
+        check=True,
+        timeout=1,
+    )
+    raise RuntimeError("Build unexpectedly completed")
+
+
+def test_inner_build_timeout_kills_descendants() -> None:
+    """An inner subprocess timeout must also trigger group cleanup by the supervisor."""
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        with pytest.raises(RuntimeError, match="timed out"):
+            presets._supervise(partial(_timed_out_build, writer), None, 10)
+        writer.close()
+        reader.settimeout(2)
+        assert reader.recv(32) == b"started\n"
         assert reader.recv(1) == b""
 
 

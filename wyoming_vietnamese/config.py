@@ -299,7 +299,6 @@ class ServerConfig:
     zerotts_model: str = DEFAULT_ZEROTTS_AUTO
     zerotts_max_codebooks: int | None = None
     zerotts_quality: str = ZeroTtsQuality.AUTO
-    zerotts_codebooks_explicit: bool = False
     max_tts_stream_seconds: float = DEFAULT_MAX_TTS_STREAM_SECONDS
 
     @classmethod
@@ -323,6 +322,13 @@ class ServerConfig:
         stt_engine = _get_stt_engine(env)
         zerotts_quality = _get_zerotts_quality(env)
         zerotts_model = _get_zerotts_model(env, quality=zerotts_quality)
+        # Leave depth unset until calibration so a directly supplied depth always wins.
+        auto_depth = (
+            tts_engine == TtsEngine.ZEROTTS
+            and zerotts_quality == ZeroTtsQuality.AUTO
+            and zerotts_model == DEFAULT_ZEROTTS_AUTO
+            and not env.get(ZeroTtsEnv.MAX_CODEBOOKS, "").strip()
+        )
         return cls(
             port=get_wyoming_port(env),
             stt_engine=stt_engine,
@@ -410,9 +416,10 @@ class ServerConfig:
             ),
             tts_cache_enabled=get_env_bool("TTS_CACHE_ENABLED", True, env),
             zerotts_quality=zerotts_quality,
-            zerotts_codebooks_explicit=bool(env.get(ZeroTtsEnv.MAX_CODEBOOKS, "").strip()),
             zerotts_model=zerotts_model,
-            zerotts_max_codebooks=_get_zerotts_max_codebooks(
+            zerotts_max_codebooks=None
+            if auto_depth
+            else _get_zerotts_max_codebooks(
                 env, quality=zerotts_quality, is_edge=is_zerotts_edge_variant()
             ),
         )

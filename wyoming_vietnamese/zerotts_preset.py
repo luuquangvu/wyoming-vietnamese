@@ -15,6 +15,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from stat import S_ISREG
 from statistics import median
@@ -179,7 +180,7 @@ def prepare_preset(
         config.tts_engine != TtsEngine.ZEROTTS
         or config.zerotts_quality != ZeroTtsQuality.AUTO
         or config.zerotts_model != DEFAULT_ZEROTTS_AUTO
-        or config.zerotts_codebooks_explicit
+        or config.zerotts_max_codebooks is not None
     ):
         return config, None
     prefix = (
@@ -254,6 +255,35 @@ def _startup_job(pipe: Connection, job: Callable[[], Path | ModelDownloadResult]
             pipe.send(str(err))
 
 
+def _check_stop(stop: threading.Event | None) -> None:
+    """Interrupt startup before starting or waiting for more work."""
+    if stop is not None and stop.is_set():
+        raise CalibrationStoppedError
+
+
+def _wait_for_job(
+    process: BaseProcess, reader: Connection, stop: threading.Event | None, timeout: float | None
+) -> Path | ModelDownloadResult:
+    """Require both a valid response and a clean exit within the same deadline."""
+    deadline = perf_counter() + timeout if timeout is not None else None
+    result: Path | ModelDownloadResult | None = None
+    while result is None or process.exitcode is None:
+        _check_stop(stop)
+        if deadline is not None and perf_counter() >= deadline:
+            raise TimeoutError("ZeroTTS runtime preparation timed out")
+        if result is None:
+            if not reader.poll(0.1):
+                continue
+            response = reader.recv()
+            if not isinstance(response, (Path, ModelDownloadResult)):
+                raise RuntimeError(f"ZeroTTS startup job failed: {response}")
+            result = response
+        process.join(0.1)
+    if process.exitcode:
+        raise RuntimeError("ZeroTTS startup job did not exit cleanly")
+    return result
+
+
 def _supervise(
     job: Callable[[], Path | ModelDownloadResult],
     stop: threading.Event | None,
@@ -261,36 +291,15 @@ def _supervise(
     cleanup: Callable[[int], None] | None = None,
 ) -> Path | ModelDownloadResult:
     """Bound startup work without tying event loop shutdown to a blocking transfer."""
-    if stop is not None and stop.is_set():
-        raise CalibrationStoppedError
+    _check_stop(stop)
     ctx = multiprocessing.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
     with reader, writer:
         process = ctx.Process(target=_startup_job, args=(writer, job))
         process.start()
         writer.close()
-        deadline = perf_counter() + timeout if timeout is not None else None
-        result: Path | ModelDownloadResult | None = None
         try:
-            while True:
-                if stop is not None and stop.is_set():
-                    raise CalibrationStoppedError
-                if deadline is not None and perf_counter() >= deadline:
-                    raise TimeoutError("ZeroTTS runtime preparation timed out")
-                if result is None:
-                    if not reader.poll(0.1):
-                        continue
-                    response = reader.recv()
-                    if not isinstance(response, (Path, ModelDownloadResult)):
-                        raise RuntimeError(f"ZeroTTS startup job failed: {response}")
-                    result = response
-                process.join(0.1)
-                if process.exitcode is None:
-                    continue
-                if process.exitcode:
-                    raise RuntimeError("ZeroTTS startup job did not exit cleanly")
-                process.close()
-                return result
+            result = _wait_for_job(process, reader, stop, timeout)
         except BaseException:
             # The child calls setsid before starting any compiler. A stop before
             # setsid still needs the direct kill, even if no group exists yet.
@@ -305,6 +314,8 @@ def _supervise(
             if cleanup is not None and pid is not None:
                 cleanup(pid)
             raise
+        process.close()
+        return result
 
 
 def _clean_build(pid: int) -> None:
@@ -344,8 +355,7 @@ class _Channel:
         deadline = perf_counter() + timeout
         data = bytearray()
         while len(data) < 4096:
-            if self.stop is not None and self.stop.is_set():
-                raise CalibrationStoppedError
+            _check_stop(self.stop)
             remaining = deadline - perf_counter()
             if remaining <= 0:
                 raise TimeoutError(f"ZeroTTS worker exceeded {timeout:g} seconds")
@@ -556,6 +566,90 @@ class Selection:
     persist: bool = False
 
 
+@dataclass
+class _Search:
+    """Track verified candidates separately from attempted tiers across model changes."""
+
+    current: Candidate
+    substituted: bool
+    persist: bool
+    prior: ZeroTtsQuality | None = None
+    last_good: Candidate | None = None
+    adjustable: bool = True
+
+    def configure(self, channel: _Channel) -> None:
+        """Match the first measurement to the loaded runtime's capabilities."""
+        expected_int8 = self.current.config.zerotts_model == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
+        if channel.int8 != expected_int8:
+            self.persist = False
+        self.adjustable = channel.adjustable
+        if not self.adjustable:
+            quality = ZeroTtsQuality.HIGH if expected_int8 else ZeroTtsQuality.ULTRA
+            self.current = Candidate(with_preset(self.current.config, quality), self.current.paths)
+
+    def measured(self, suggested: ZeroTtsQuality) -> Selection | ZeroTtsQuality:
+        """Stop at the target, a runtime limit, or a reversal of direction."""
+        quality = self.current.quality
+        if not self.adjustable and (self.substituted or suggested == ZeroTtsQuality.BALANCED):
+            if _TIERS.index(suggested) > _TIERS.index(quality):
+                _LOGGER.warning("Full-depth ZeroTTS exceeds target; cannot reduce depth")
+            return Selection(self.current, self.last_good, self.persist)
+        if suggested == quality or (self.substituted and suggested == ZeroTtsQuality.ULTRA):
+            return Selection(self.current, self.last_good, self.persist)
+        if suggested == self.prior and self.last_good is not None:
+            return Selection(self.last_good, persist=self.persist)
+        self.last_good = self.current
+        return suggested
+
+    def failed(self, err: Exception) -> Selection | ZeroTtsQuality:
+        """Roll back a failed upgrade or try the next lower unmeasured tier."""
+        quality = self.current.quality
+        _LOGGER.warning("ZeroTTS calibration failed at %s: %s", quality, err)
+        if self.last_good and _TIERS.index(self.last_good.quality) > _TIERS.index(quality):
+            return Selection(self.last_good)
+        if quality == ZeroTtsQuality.LOW or (
+            not self.adjustable and (self.substituted or quality == ZeroTtsQuality.HIGH)
+        ):
+            if self.last_good is None:
+                raise RuntimeError("No ZeroTTS preset completed calibration") from err
+            return Selection(self.last_good)
+        if not isinstance(err, TimeoutError):
+            self.persist = False
+        return _TIERS[_TIERS.index(quality) + 1]
+
+    def switch_model(
+        self, config: ServerConfig, download: Callable[[ServerConfig], ModelDownloadResult]
+    ) -> Selection | None:
+        """Switch verified files or keep probing smaller Q8 depths when Q4 is unavailable."""
+        try:
+            candidate = Candidate(config, download(config))
+            if not candidate.matches():
+                raise RuntimeError(f"{config.zerotts_model} unavailable")
+        except CalibrationStoppedError:
+            raise
+        except Exception as err:
+            _LOGGER.warning("Cannot switch ZeroTTS preset: %s", err)
+            if self.current.quality != ZeroTtsQuality.ULTRA or not self.adjustable:
+                if self.last_good is None:
+                    raise RuntimeError("No usable ZeroTTS model for calibration") from err
+                return Selection(self.last_good)
+            # Q8/16 was already attempted. The next distinct Q8 depth is 14.
+            self.substituted = True
+            self.persist = False
+            self.prior = ZeroTtsQuality.HIGH
+            self.current = Candidate(self.at_depth(ZeroTtsQuality.BALANCED), self.current.paths)
+        else:
+            self.prior, self.current = self.current.quality, candidate
+        return None
+
+    def at_depth(self, quality: ZeroTtsQuality) -> ServerConfig:
+        """Keep the available GGUF when measuring a substituted model."""
+        config = with_preset(self.current.config, quality)
+        if self.substituted:
+            config = replace(config, zerotts_model=self.current.config.zerotts_model)
+        return config
+
+
 def select_preset(
     start: Candidate,
     threads: int,
@@ -566,7 +660,6 @@ def select_preset(
     """Follow measured performance in one direction and never repeat a measurement."""
     current = start
     substituted = not start.matches()
-    persist = not substituted
     if substituted:
         target = start.paths.zerotts_resolution
         if target is None:
@@ -589,82 +682,44 @@ def select_preset(
     elif cache.saved == start.quality:
         return Selection(start)
 
-    prior: ZeroTtsQuality | None = None
-    last_good: Candidate | None = None
+    search = _Search(current, substituted, persist=not substituted)
+    return _measure_presets(search, threads, download, stop)
+
+
+def _measure_presets(
+    search: _Search,
+    threads: int,
+    download: Callable[[ServerConfig], ModelDownloadResult],
+    stop: threading.Event | None,
+) -> Selection:
+    """Reuse one worker per model and release it before any replacement download."""
     channel = None
-    adjustable = True
     with ExitStack() as stack:
         while True:
-            if stop is not None and stop.is_set():
-                raise CalibrationStoppedError
-            quality = current.quality
+            _check_stop(stop)
             try:
                 if channel is None:
+                    current = search.current
                     channel = stack.enter_context(
                         _session(current.config, current.paths, threads, stop)
                     )
-                    expected_int8 = current.config.zerotts_model == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
-                    if channel.int8 != expected_int8:
-                        persist = False
-                    adjustable = channel.adjustable
-                    if not adjustable:
-                        quality = ZeroTtsQuality.HIGH if expected_int8 else ZeroTtsQuality.ULTRA
-                        current = Candidate(with_preset(current.config, quality), current.paths)
-                suggested = benchmark(channel, quality, prior)
+                    search.configure(channel)
+                suggested = benchmark(channel, search.current.quality, search.prior)
             except (OSError, EOFError, RuntimeError, ValueError) as err:
-                _LOGGER.warning("ZeroTTS calibration failed at %s: %s", quality, err)
                 stack.close()
                 channel = None
-                if last_good and _TIERS.index(last_good.quality) > _TIERS.index(quality):
-                    return Selection(last_good)
-                if quality == ZeroTtsQuality.LOW or (
-                    not adjustable and (substituted or quality == ZeroTtsQuality.HIGH)
-                ):
-                    if last_good is None:
-                        raise RuntimeError("No ZeroTTS preset completed calibration") from err
-                    return Selection(last_good)
-                if not isinstance(err, TimeoutError):
-                    persist = False
-                suggested = _TIERS[_TIERS.index(quality) + 1]
+                decision = search.failed(err)
             else:
-                if not adjustable and (substituted or suggested == ZeroTtsQuality.BALANCED):
-                    if _TIERS.index(suggested) > _TIERS.index(quality):
-                        _LOGGER.warning("Full-depth ZeroTTS exceeds target; cannot reduce depth")
-                    return Selection(current, last_good, persist)
-                if suggested == quality or (substituted and suggested == ZeroTtsQuality.ULTRA):
-                    return Selection(current, last_good, persist)
-                if suggested == prior and last_good is not None:
-                    return Selection(last_good, persist=persist)
-                last_good = current
-            config = with_preset(current.config, suggested)
-            paths = current.paths
-            if substituted:
-                config = replace(config, zerotts_model=current.config.zerotts_model)
-            if config.zerotts_model != current.config.zerotts_model:
-                stack.close()
-                channel = None
-                if stop is not None and stop.is_set():
-                    raise CalibrationStoppedError
-                try:
-                    paths = download(config)
-                    if not Candidate(config, paths).matches():
-                        raise RuntimeError(f"{config.zerotts_model} unavailable")
-                except CalibrationStoppedError:
-                    raise
-                except Exception as err:
-                    _LOGGER.warning("Cannot switch ZeroTTS preset: %s", err)
-                    if quality != ZeroTtsQuality.ULTRA or not adjustable:
-                        if last_good is None:
-                            raise RuntimeError("No usable ZeroTTS model for calibration") from err
-                        return Selection(last_good)
-                    # Q8/16 was already measured. The next distinct Q8 depth is 14.
-                    substituted = True
-                    persist = False
-                    paths = current.paths
-                    config = replace(
-                        current.config,
-                        zerotts_quality=ZeroTtsQuality.BALANCED,
-                        zerotts_max_codebooks=resolve_quality_codebooks(ZeroTtsQuality.BALANCED),
-                    )
-                    quality = ZeroTtsQuality.HIGH
-            prior, current = quality, Candidate(config, paths)
+                decision = search.measured(suggested)
+            if isinstance(decision, Selection):
+                return decision
+            config = search.at_depth(decision)
+            if config.zerotts_model == search.current.config.zerotts_model:
+                search.prior = search.current.quality
+                search.current = Candidate(config, search.current.paths)
+                continue
+            stack.close()
+            channel = None
+            _check_stop(stop)
+            if result := search.switch_model(config, download):
+                return result
