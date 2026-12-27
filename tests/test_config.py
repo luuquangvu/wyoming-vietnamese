@@ -373,10 +373,24 @@ def test_server_config_zerotts_quality() -> None:
     config_auto = ServerConfig.from_env({ZeroTtsEnv.QUALITY: "auto"})
     assert config_auto.zerotts_quality == ZeroTtsQuality.AUTO
 
-    # High quality: q8_0 model and 16 codebooks
+    ultra = ServerConfig.from_env({ZeroTtsEnv.QUALITY: "ultra"})
+    assert ultra.zerotts_quality == ZeroTtsQuality.ULTRA
+    assert ultra.zerotts_model == ZeroTtsFile.Q8_0_GGUF_MODEL
+    assert ultra.zerotts_max_codebooks == 16
+    balanced = ServerConfig.from_env({ZeroTtsEnv.QUALITY: "balanced"})
+    assert balanced.zerotts_quality == ZeroTtsQuality.BALANCED
+    assert balanced.zerotts_model == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
+    assert balanced.zerotts_max_codebooks == 14
+    for preset in (ultra, balanced):
+        for selector in ("auto", "DEFAULT"):
+            selected = ServerConfig.from_env(
+                {ZeroTtsEnv.QUALITY: preset.zerotts_quality, ZeroTtsEnv.MODEL: selector}
+            )
+            assert selected.zerotts_model == preset.zerotts_model
+
     config_high = ServerConfig.from_env({ZeroTtsEnv.QUALITY: "high"})
     assert config_high.zerotts_quality == ZeroTtsQuality.HIGH
-    assert config_high.zerotts_model == ZeroTtsFile.Q8_0_GGUF_MODEL
+    assert config_high.zerotts_model == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
     assert config_high.zerotts_max_codebooks == ZeroTtsCodebook.HIGH
 
     # Medium quality: q4-hybrid model and 12 codebooks
@@ -394,16 +408,16 @@ def test_server_config_zerotts_quality() -> None:
     # Granular overrides take precedence over quality tier
     config_override = ServerConfig.from_env(
         {
-            ZeroTtsEnv.QUALITY: "high",
+            ZeroTtsEnv.QUALITY: "ultra",
             ZeroTtsEnv.MODEL: "q4_hybrid",
             ZeroTtsEnv.MAX_CODEBOOKS: "8",
         }
     )
-    assert config_override.zerotts_quality == ZeroTtsQuality.HIGH
+    assert config_override.zerotts_quality == ZeroTtsQuality.ULTRA
     assert config_override.zerotts_model == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
     assert config_override.zerotts_max_codebooks == 8
 
     # Strictly reject non-standard aliases and invalid tiers
-    for invalid in ("studio", "med", "balanced", "fast", "edge", "ultra", "invalid"):
+    for invalid in ("studio", "med", "fast", "edge", "invalid"):
         with pytest.raises(ValueError, match="ZEROTTS_QUALITY is invalid"):
             ServerConfig.from_env({ZeroTtsEnv.QUALITY: invalid})

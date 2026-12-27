@@ -359,7 +359,8 @@ def test_normalize_zerotts_model_preserve_auto() -> None:
 
 def test_resolve_quality_zerotts_model() -> None:
     """Test resolve_quality_zerotts_model maps quality tiers to model filenames."""
-    assert resolve_quality_zerotts_model(ZeroTtsQuality.HIGH) == ZeroTtsFile.Q8_0_GGUF_MODEL
+    assert resolve_quality_zerotts_model(ZeroTtsQuality.ULTRA) == ZeroTtsFile.Q8_0_GGUF_MODEL
+    assert resolve_quality_zerotts_model(ZeroTtsQuality.HIGH) == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
     assert resolve_quality_zerotts_model(ZeroTtsQuality.MEDIUM) == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
     assert resolve_quality_zerotts_model(ZeroTtsQuality.LOW) == ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
     assert resolve_quality_zerotts_model(ZeroTtsQuality.AUTO) == DEFAULT_ZEROTTS_AUTO

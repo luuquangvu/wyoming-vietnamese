@@ -75,6 +75,8 @@ from .tts_model import (
 from .voice_usage import RecentVoiceStore
 
 if TYPE_CHECKING:
+    import ctypes
+
     from .zerotts_engine import ZeroTtsGgmlEngine
 
 AnyVoiceSpec = NghiTtsVoiceSpec | ZeroTtsVoiceSpec
@@ -3343,6 +3345,7 @@ def initialize_zerotts(
     resolution: ZeroTtsModelResolution | None = None,
     codec_int8: bool | None = None,
     max_codebooks: int | None = None,
+    runtime: ctypes.CDLL | None = None,
 ) -> ZeroTtsGgmlEngine:
     """Initialize ZeroTTS using default GGUF and runtime paths unless overridden.
 
@@ -3356,6 +3359,7 @@ def initialize_zerotts(
         resolution: Optional pre-resolved ZeroTTS model resolution carrying spec and path.
         codec_int8: Optional override for MOSS neural codec INT8 precision.
         max_codebooks: Optional upper bound on generated acoustic codebooks.
+        runtime: Preloaded GGML runtime for calibration.
 
     Returns:
         Configured ZeroTtsGgmlEngine instance.
@@ -3398,6 +3402,8 @@ def initialize_zerotts(
     )
     initialization_started = perf_counter()
     engine_kwargs: dict[str, Any] = {}
+    if runtime is not None:
+        engine_kwargs["runtime"] = runtime
     if codec_int8 is not None:
         engine_kwargs["codec_int8"] = codec_int8
     if max_codebooks is not None:

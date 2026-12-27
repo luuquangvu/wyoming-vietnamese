@@ -1604,8 +1604,9 @@ def test_download_models_zerotts_custom_absolute_path_skips_gguf_sync(
     assert custom_gguf.read_bytes() == b"CUSTOM_GGUF_DATA"
 
 
+@pytest.mark.parametrize("model", [None, "auto"])
 def test_download_models_zerotts_quality_env_selection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str | None
 ) -> None:
     """Test download_models honors ZEROTTS_QUALITY when zerotts_quant is unset."""
     monkeypatch.delenv(ZeroTtsEnv.MODEL, raising=False)
@@ -1616,15 +1617,18 @@ def test_download_models_zerotts_quality_env_selection(
         lambda quant, **kw: q4_spec if quant and ("q4" in quant or "hybrid" in quant) else tts_spec,
     )
 
-    # ZEROTTS_QUALITY="high" downloads Q8 model
-    monkeypatch.setenv(ZeroTtsEnv.QUALITY, "high")
-    paths_high, _ = _execute_zerotts_download(
-        tmp_path / "run_high", monkeypatch, stt, tts_snapshot, test_voice
+    # Only ultra downloads Q8.
+    if model is not None:
+        monkeypatch.setenv(ZeroTtsEnv.MODEL, model)
+    monkeypatch.setenv(ZeroTtsEnv.QUALITY, "ultra")
+    paths_ultra, _ = _execute_zerotts_download(
+        tmp_path / "run_ultra", monkeypatch, stt, tts_snapshot, test_voice
     )
-    assert paths_high.zerotts_resolution is not None
-    assert paths_high.zerotts_resolution.spec is tts_spec
+    assert paths_ultra.zerotts_resolution is not None
+    assert paths_ultra.zerotts_resolution.spec is tts_spec
 
     # ZEROTTS_QUALITY="medium" downloads Q4-Hybrid model
+    monkeypatch.setenv(ZeroTtsEnv.MODEL, "default")
     monkeypatch.setenv(ZeroTtsEnv.QUALITY, "medium")
     paths_med, _ = _execute_zerotts_download(
         tmp_path / "run_med", monkeypatch, stt, tts_snapshot, test_voice

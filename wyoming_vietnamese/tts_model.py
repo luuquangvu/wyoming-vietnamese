@@ -561,9 +561,14 @@ def resolve_quality_zerotts_model(quality: str = ZeroTtsQuality.AUTO) -> str:
     Returns:
         GGUF model filename or 'auto'.
     """
-    if quality == ZeroTtsQuality.HIGH:
+    if quality == ZeroTtsQuality.ULTRA:
         return ZeroTtsFile.Q8_0_GGUF_MODEL
-    if quality in (ZeroTtsQuality.MEDIUM, ZeroTtsQuality.LOW):
+    if quality in (
+        ZeroTtsQuality.HIGH,
+        ZeroTtsQuality.BALANCED,
+        ZeroTtsQuality.MEDIUM,
+        ZeroTtsQuality.LOW,
+    ):
         return ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
     return DEFAULT_ZEROTTS_AUTO
 
@@ -582,8 +587,10 @@ def resolve_quality_codebooks(
     Returns:
         Integer maximum codebook count.
     """
-    if quality == ZeroTtsQuality.HIGH:
+    if quality in (ZeroTtsQuality.HIGH, ZeroTtsQuality.ULTRA):
         return ZeroTtsCodebook.HIGH
+    if quality == ZeroTtsQuality.BALANCED:
+        return ZeroTtsCodebook.BALANCED
     if quality == ZeroTtsQuality.MEDIUM:
         return ZeroTtsCodebook.MEDIUM
     if quality == ZeroTtsQuality.LOW:

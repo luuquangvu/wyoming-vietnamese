@@ -52,7 +52,24 @@ uv run --locked pytest tests/test_zerotts_integration.py -q -n0 --no-cov
 
 By default the test looks for `scratch/models` and `scratch/lib/**/libzerotts.so`. The model and library defaults are independent, so set `WYOMING_VIETNAMESE_ZEROTTS_LIB` when the native library is outside `scratch/lib`. Override the assets, library, and GGUF model with `WYOMING_VIETNAMESE_ZEROTTS_ASSETS`, `WYOMING_VIETNAMESE_ZEROTTS_LIB`, and `WYOMING_VIETNAMESE_ZEROTTS_GGUF`.
 
-These tests are opt-in and are not part of the default CI validation; run them locally or in a dedicated environment. If the run is enabled but the model, voice pack, codec, or native library is missing, the test fails with a message naming the missing location instead of silently skipping.
+These tests are opt-in. The base run requires the model, Mai Chi pack, FP32 codec and native library. Without the optional INT8 decoder, only INT8 cases skip. Pipeline comparisons need at least two available CPUs.
+
+The audio tests compare sequential and pipelined output byte for byte with the same seed and codec. To also check speaker identity, set `WYOMING_VIETNAMESE_ZEROTTS_CLONING_MODELS` to the parent of the populated `zerotts-cloning/` directory. Supply all voice packs from `ZEROTTS_VOICES` under `<assets>/voices/<id>/voice.npz`, both decoders (FP32 and INT8) and both cloning encoders offline. The test verifies each pack against the pinned SHA-256 before starting. Run separately with each GGUF of interest.
+
+Speaker checks require both decoders and identify the GGUF by its pinned SHA-256. Run separately with Q4-Hybrid (INT8 at 16/14/12/10 codebooks, plus FP32 at 16) and Q8 (FP32 at 16, plus INT8 at 12/10). Q8 skips the two Q4-only 16/14 INT8 checks. Each voice has five fixed prompt/seed pairs, a measured per-voice miss limit and prompt duration bounds. Use `-s` to see misses (seed, requested voice, closest rival). Ties count as misses. For each of the 28 pairs, the summed cosine similarity for the requested voices must beat swapping them on a majority of prompts. Pronunciation and naturalness require separate assessment.
+
+For example, with the server's model layout under `$DOWNLOAD_DIR` and the native library path in `$ZEROTTS_LIB_PATH`:
+
+```bash
+export WYOMING_VIETNAMESE_RUN_ZEROTTS_INTEGRATION=1
+export WYOMING_VIETNAMESE_ZEROTTS_ASSETS="$DOWNLOAD_DIR/tts/zerotts"
+export WYOMING_VIETNAMESE_ZEROTTS_LIB="$ZEROTTS_LIB_PATH"
+export WYOMING_VIETNAMESE_ZEROTTS_CLONING_MODELS="$DOWNLOAD_DIR"
+for gguf in zerotts-q4-hybrid.gguf zerotts-q8_0.gguf; do
+  WYOMING_VIETNAMESE_ZEROTTS_GGUF="$WYOMING_VIETNAMESE_ZEROTTS_ASSETS/gguf/$gguf" \
+    uv run --locked pytest tests/test_zerotts_integration.py -s -n0 --no-cov || exit 1
+done
+```
 
 When changing the Dockerfile, Compose files, model download logic, or bundled runtime assets, also verify that the image builds and starts locally:
 

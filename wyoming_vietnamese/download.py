@@ -86,6 +86,10 @@ __all__ = [
 ]
 
 
+class HybridConversionError(RuntimeError):
+    """Verified Q8 was available but the local Q4 conversion failed."""
+
+
 class ModelDownloadResult(dict[str, Path]):
     """Result of model synchronization containing structured paths and ZeroTTS resolution."""
 
@@ -245,11 +249,14 @@ def download_models(
         tts_voices = tuple(v for v in tts_voices if not isinstance(v, LocalZeroTtsVoice))
         if zerotts_quant is not None:
             effective_quant = zerotts_quant
-        elif model_env := os.environ.get(ZeroTtsEnv.MODEL, "").strip():
-            effective_quant = model_env
         else:
             quality = os.environ.get(ZeroTtsEnv.QUALITY, "").strip().lower()
-            effective_quant = tts_model.resolve_quality_zerotts_model(quality)
+            model_env = os.environ.get(ZeroTtsEnv.MODEL, "").strip()
+            effective_quant = (
+                tts_model.resolve_quality_zerotts_model(quality)
+                if model_env.lower() in ("", "auto", "default")
+                else model_env
+            )
         normalized_quant = normalize_zerotts_model(effective_quant)
 
         def _download_spec_resolver(
@@ -302,12 +309,6 @@ def download_models(
                 "Using verified local ZeroTTS model without a remote check: %s",
                 existing_target.gguf_path,
             )
-            _ensure_zerotts_int8_codec(
-                download_dir,
-                tts_dest,
-                existing_target.spec,
-                existing_target.gguf_path,
-            )
             zerotts_resolution = existing_target
         else:
             try:
@@ -337,6 +338,12 @@ def download_models(
                     zerotts_resolution = fallback
                 else:
                     raise
+        _ensure_zerotts_int8_codec(
+            download_dir,
+            tts_dest,
+            zerotts_resolution.spec,
+            zerotts_resolution.gguf_path,
+        )
     elif tts_engine_name == TtsEngine.NGHITTS:
         nghitts_voices = tuple(voice for voice in tts_voices if isinstance(voice, NghiTtsVoiceSpec))
         tts_snapshots = {
@@ -1148,12 +1155,12 @@ def _structure_zerotts_hybrid_artifact(
             raise RuntimeError(
                 f"Generated ZeroTTS hybrid model {dst!s} does not match its recorded SHA-256 digest"
             )
-    except Exception:
+    except Exception as err:
         if dst.is_dir() and not dst.is_symlink():
             shutil.rmtree(dst)
         else:
             dst.unlink(missing_ok=True)
-        raise
+        raise HybridConversionError(str(err)) from err
     return dst
 
 

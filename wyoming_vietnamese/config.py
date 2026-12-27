@@ -223,15 +223,15 @@ def _get_tts_voices(
 
 
 def _get_zerotts_quality(environ: Mapping[str, str]) -> str:
-    """Read and validate the ZeroTTS quality tier (auto, high, medium, low)."""
+    """Read and validate the ZeroTTS quality tier."""
     raw_val = environ.get(ZeroTtsEnv.QUALITY, ZeroTtsQuality.AUTO).strip().lower()
     if not raw_val or raw_val == ZeroTtsQuality.AUTO:
         return ZeroTtsQuality.AUTO
-    if raw_val in (ZeroTtsQuality.HIGH, ZeroTtsQuality.MEDIUM, ZeroTtsQuality.LOW):
+    if raw_val in ZeroTtsQuality:
         return raw_val
     raise ValueError(
         f"{ZeroTtsEnv.QUALITY} is invalid: {raw_val!r}. "
-        "Expected 'auto', 'high', 'medium', or 'low'."
+        f"Expected one of: {', '.join(ZeroTtsQuality)}."
     )
 
 
@@ -242,7 +242,8 @@ def _get_zerotts_model(
     """Read and validate the ZeroTTS model filename, quality tier default, or auto-selector."""
     if raw_value := environ.get(ZeroTtsEnv.MODEL, "").strip():
         normalized = normalize_zerotts_model(raw_value, preserve_auto=True)
-        return normalized or DEFAULT_ZEROTTS_AUTO
+        if normalized and normalized != DEFAULT_ZEROTTS_AUTO:
+            return normalized
     return resolve_quality_zerotts_model(quality)
 
 
@@ -321,6 +322,13 @@ class ServerConfig:
         stt_engine = _get_stt_engine(env)
         zerotts_quality = _get_zerotts_quality(env)
         zerotts_model = _get_zerotts_model(env, quality=zerotts_quality)
+        # Leave depth unset until calibration so a directly supplied depth always wins.
+        auto_depth = (
+            tts_engine == TtsEngine.ZEROTTS
+            and zerotts_quality == ZeroTtsQuality.AUTO
+            and zerotts_model == DEFAULT_ZEROTTS_AUTO
+            and not env.get(ZeroTtsEnv.MAX_CODEBOOKS, "").strip()
+        )
         return cls(
             port=get_wyoming_port(env),
             stt_engine=stt_engine,
@@ -409,7 +417,9 @@ class ServerConfig:
             tts_cache_enabled=get_env_bool("TTS_CACHE_ENABLED", True, env),
             zerotts_quality=zerotts_quality,
             zerotts_model=zerotts_model,
-            zerotts_max_codebooks=_get_zerotts_max_codebooks(
+            zerotts_max_codebooks=None
+            if auto_depth
+            else _get_zerotts_max_codebooks(
                 env, quality=zerotts_quality, is_edge=is_zerotts_edge_variant()
             ),
         )
