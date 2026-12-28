@@ -186,7 +186,7 @@ environment:
   WYOMING_PORT: 10300
   STT_ENGINE: "zipformer"
   TTS_ENGINE: "nghitts"
-  TTS_VOICE: "ngoc-huyen-moi, duy-onyx-moi, thanh-phuong-viettel, ngoc-ngan, mai-phuong"
+  TTS_VOICE: "ngoc-huyen-moi, duy-onyx-moi"
   LOG_LEVEL: "info"
 ```
 
@@ -199,7 +199,7 @@ environment:
   WYOMING_PORT: 10300
   STT_ENGINE: "gipformer"
   TTS_ENGINE: "nghitts"
-  TTS_VOICE: "ngoc-huyen-moi, duy-onyx-moi, thanh-phuong-viettel, ngoc-ngan, mai-phuong"
+  TTS_VOICE: "ngoc-huyen-moi, duy-onyx-moi"
   LOG_LEVEL: "info"
 ```
 
@@ -212,7 +212,7 @@ environment:
   WYOMING_PORT: 10300
   STT_ENGINE: "gipformer"
   TTS_ENGINE: "zerotts"
-  TTS_VOICE: "maichi, baotrang, giahuy, hamy, huuduc"
+  TTS_VOICE: "maichi, hamy, huuduc, quangminh, tiendat"
   LOG_LEVEL: "info"
 ```
 
@@ -302,17 +302,23 @@ Khi khởi động, dịch vụ kiểm tra kiến trúc/tập lệnh CPU và RAM
 
 Lần đầu chạy `auto`, log INFO báo đang tìm preset tối ưu. **Cổng Wyoming chưa mở trong lúc đo**, nên cả STT và TTS chỉ nhận yêu cầu sau khi khởi tạo xong. Hãy đợi log `Wyoming STT/TTS service is ready`.
 
-Hệ thống dự đoán một preset theo tập lệnh CPU, số nhân và số luồng khả dụng rồi đo ba câu cố định sau khi làm nóng. Cả RTF và thời gian tới đoạn âm thanh đầu tiên đều lấy trung vị. Nếu RTF vượt 0,8 hoặc thời gian vượt 500 ms, hệ thống hạ một mức. Nếu RTF dưới 0,65 và thời gian dưới 400 ms, hệ thống thử tăng một mức. Trong khoảng còn lại, hệ thống giữ nguyên preset. Nếu tăng quá mức, hệ thống quay lại mức đã đạt mà không đo lại. Nếu `low` vẫn chậm, hệ thống giữ `low` và ghi cảnh báo. Chuyển giữa `high` và `ultra` có thể cần tải thêm mô hình.
+Hệ thống dự đoán một preset theo tập lệnh CPU, số nhân và số luồng khả dụng rồi làm nóng mô hình. Trước vòng đo đầu tiên, hệ thống chờ tải CPU dưới 20% trong 3 giây liên tiếp, kiểm tra mỗi giây. Trên Linux, hệ thống đọc `/proc/stat` cho các CPU mà tiến trình được phép sử dụng (kể cả giới hạn Docker `cpuset`) và tính cả thời gian chờ I/O. Nếu không xác định được danh sách CPU hoặc Docker chỉ giới hạn CPU bằng quota, số liệu có thể phản ánh tải toàn máy chủ.
+
+Nếu không đọc được số liệu ngay từ đầu, hệ thống chờ 3 giây. Nếu mất số liệu giữa chừng, hệ thống bắt đầu đếm lại 3 giây ổn định khi có đủ mẫu mới. Sau tối đa 20 giây, nếu chưa xác nhận được CPU ổn định, hệ thống vẫn đo nhưng không lưu kết quả thấp hơn preset dự đoán. Khi dùng lại preset đã lưu, hệ thống bỏ qua bước chờ và đo.
+
+Mỗi vòng đo ba câu cố định và lấy trung vị riêng cho RTF và thời gian tới đoạn âm thanh đầu tiên. Nếu RTF vượt 0,8 hoặc thời gian vượt 500 ms, hệ thống đo lại cùng preset trước khi hạ mức. Nếu hai vòng cho kết quả trái nhau, vòng thứ ba quyết định. Hệ thống nghỉ 2 giây trước mỗi vòng xác nhận. **Phải có hai vòng vượt ngưỡng mới hạ mức.** Nếu chỉ vòng đầu vượt ngưỡng, hệ thống giữ nguyên preset.
+
+Nếu ngay vòng đầu RTF dưới 0,65 và thời gian dưới 400 ms, hệ thống thử tăng một mức. Trong khoảng còn lại, hệ thống giữ nguyên preset. Nếu tăng quá mức, hệ thống quay lại mức đã đạt mà không đo lại. Nếu `low` vẫn chậm, hệ thống giữ `low` và ghi cảnh báo. Chuyển giữa `high` và `ultra` có thể cần tải thêm mô hình.
 
 **Ảnh Docker của dự án đã có sẵn thư viện GGML.** Khi khởi động, container chọn phiên bản phù hợp với CPU và không cần biên dịch lại. Lần đầu chạy `auto`, thiết bị vẫn cần thời gian để tải mô hình nếu chưa có, nạp mô hình và đo hiệu năng.
 
-Benchmark chạy trong tiến trình riêng. Mỗi lần nạp và làm nóng mô hình để đo có giới hạn 90 giây; ba câu của mỗi mức có tổng thời gian tối đa 30 giây. Khi đo quá hạn, hệ thống dừng tiến trình đó và hạ một mức hoặc quay lại mức đã đạt. Các giới hạn này không bao gồm thời gian tải mô hình hay khởi tạo dịch vụ thực tế.
+Benchmark chạy trong tiến trình riêng. Mỗi lần nạp và làm nóng mô hình để đo có giới hạn 90 giây; mỗi vòng đo có tối đa 30 giây (tối đa ba vòng mỗi mức). Khi đo quá hạn, hệ thống dừng tiến trình đó và hạ một mức hoặc quay lại mức đã đạt, không lưu kết quả của lần khởi động này. Các giới hạn này không bao gồm thời gian tải mô hình hay khởi tạo dịch vụ thực tế.
 
 Khi chạy trực tiếp từ mã nguồn, nếu không nạp được thư viện GGML có sẵn, hệ thống có thể biên dịch thư viện trước khi đo. Bước biên dịch có tối đa 30 phút, trong đó `cmake --build` có tối đa 10 phút.
 
-Nếu thư viện thiếu hàm `zerotts_set_max_codebooks`, hệ thống chỉ đo ở độ sâu đầy đủ (16 codebook). Với thư viện này, `auto` có thể chọn `high` hoặc `ultra` ngay cả khi CPU được dự đoán ở mức thấp hơn.
+Nếu thư viện thiếu hàm `zerotts_set_max_codebooks`, hệ thống chỉ đo ở độ sâu đầy đủ (16 codebook). Với thư viện này, `auto` có thể chọn `high` hoặc `ultra` ngay cả khi CPU được dự đoán ở mức thấp hơn. Hệ thống bỏ qua vòng xác nhận khi không thể hạ mức, nhưng vẫn đo xác nhận trước khi chuyển từ Q8 sang Q4.
 
-Kết quả nằm trong `CACHE_DIR/zerotts_preset.json` (mặc định `/app/.cache/zerotts_preset.json`). Giữ volume `cache` để dùng lại khi khởi động. Xóa riêng tệp này để đo lại. Hệ thống cũng đo lại nếu tệp hỏng, thông tin CPU nhận diện được, số luồng, phiên bản hiệu chỉnh hoặc revision mô hình thay đổi. Kết quả chỉ được lưu sau khi engine phục vụ khởi tạo thành công với đúng mô hình, codec và số codebook. Nếu thiếu mô hình hoặc việc nâng cấp thất bại, hệ thống ưu tiên cấu hình đã chạy được và giữ nguyên tệp cũ.
+Kết quả nằm trong `CACHE_DIR/zerotts_preset.json` (mặc định `/app/.cache/zerotts_preset.json`). Giữ volume `cache` để dùng lại khi khởi động. Xóa riêng tệp này để đo lại. Hệ thống cũng đo lại nếu tệp hỏng, thông tin CPU nhận diện được, số luồng, phiên bản hiệu chỉnh, revision mô hình hoặc nội dung thư viện ZeroTTS/GGML thay đổi. Nếu ảnh Docker mới chỉ thay đổi thời gian sửa tệp thư viện, kết quả vẫn được dùng lại. Kết quả chỉ được lưu sau khi engine phục vụ khởi tạo thành công với đúng mô hình, codec và số codebook. Nếu thiếu mô hình hoặc việc nâng cấp thất bại, hệ thống ưu tiên cấu hình đã chạy được và giữ nguyên tệp cũ.
 
 Khi chỉ còn Q8, hệ thống có thể dùng Q8 ở số codebook thấp hơn. Nếu codec INT8 không nạp được, engine có thể dùng FP32. Cấu hình thực tế nằm ngoài năm preset được công bố là `custom` và không ghi vào tệp preset. Nếu không có mức nào đo thành công, dịch vụ dừng khởi động để tránh nạp lại mô hình vừa bị treo trong tiến trình chính.
 
@@ -335,7 +341,7 @@ docker run -d \
   -p 10300:10300 \
   -e STT_ENGINE="zipformer" \
   -e TTS_ENGINE="nghitts" \
-  -e TTS_VOICE="ngoc-huyen-moi, duy-onyx-moi, thanh-phuong-viettel, ngoc-ngan, mai-phuong" \
+  -e TTS_VOICE="ngoc-huyen-moi, duy-onyx-moi" \
   -v wyoming-vietnamese-cache:/app/.cache \
   -v wyoming-vietnamese-models:/app/models \
   ghcr.io/luuquangvu/wyoming-vietnamese:latest

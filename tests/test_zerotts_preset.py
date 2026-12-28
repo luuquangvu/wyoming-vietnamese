@@ -11,12 +11,14 @@ import threading
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
+from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
 
+from wyoming_vietnamese import zerotts_engine
 from wyoming_vietnamese import zerotts_preset as presets
 from wyoming_vietnamese.__main__ import _start_tts
 from wyoming_vietnamese.config import ServerConfig
@@ -24,6 +26,7 @@ from wyoming_vietnamese.const import ZeroTtsQuality
 from wyoming_vietnamese.download import ModelDownloadResult
 from wyoming_vietnamese.tts_model import ZEROTTS_MODEL, ZEROTTS_Q4_MODEL, ZeroTtsModelResolution
 from wyoming_vietnamese.zerotts_engine import ZeroTtsGgmlEngine
+from wyoming_vietnamese.zerotts_preset import CooldownStatus
 
 
 def test_cache_validation_and_overrides(
@@ -69,8 +72,11 @@ def test_cache_validation_and_overrides(
         manual = replace(config, zerotts_max_codebooks=depth)
         assert presets.prepare_preset(manual, resources, 4) == (manual, None)
     assert cache.load() == ZeroTtsQuality.MEDIUM
-    monkeypatch.setattr(Path, "replace", Mock(side_effect=PermissionError))
-    cache.save(ZeroTtsQuality.HIGH)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", Mock(side_effect=PermissionError))
+        cache.save(ZeroTtsQuality.HIGH)
+    # Even when writes recover, this startup must preserve the previous preset.
+    cache.save(ZeroTtsQuality.LOW)
     assert cache.load() == ZeroTtsQuality.MEDIUM
 
 
@@ -89,7 +95,11 @@ def test_local_build_finalizes_cache_signature(
     _, restart = presets.prepare_preset(config, resources, 4)
     assert restart is not None
     assert restart.saved == "high"
-    library.write_bytes(b"replacement")
+    stamp = library.stat().st_mtime_ns
+    os.utime(library, ns=(stamp, stamp + 2_000_000_000))
+    assert cache.load() == "high"
+    library.write_bytes(b"modified")
+    os.utime(library, ns=(stamp, stamp))
     _, changed = presets.prepare_preset(config, resources, 4)
     assert changed is not None
     assert changed.saved is None
@@ -122,10 +132,75 @@ def test_cache_tracks_resolved_ggml_dependencies(
     assert cache.load() is None
     cache.save(ZeroTtsQuality.HIGH)
     os.utime(dependency, ns=(stamp, stamp + 2_000_000_000))
+    assert cache.load() == ZeroTtsQuality.HIGH
+    dependency.write_bytes(b"alt")
+    os.utime(dependency, ns=(stamp, stamp))
     assert cache.load() is None
     cache.save(ZeroTtsQuality.HIGH)
     dependency.unlink()
     assert cache.load() is None
+
+
+def test_signature_aliases_and_partial_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hash aliases once per snapshot and notice newly incomplete GGML installations."""
+    library = tmp_path / "libzerotts.so"
+    library.write_bytes(b"standalone")
+    alias = tmp_path / "alias.so"
+    alias.symlink_to(library)
+    monkeypatch.setattr(
+        zerotts_engine,
+        "get_zerotts_candidate_lib_paths",
+        lambda: [("env", alias), ("compat", library)],
+    )
+    digest = Mock(wraps=presets._library_digest)
+    monkeypatch.setattr(presets, "_library_digest", digest)
+    cache = presets.PresetCache(tmp_path / "preset.json", "test")
+    cache.save(ZeroTtsQuality.HIGH)
+    digest.assert_called_once_with(library.resolve())
+    extra = tmp_path / "libggml.so"
+    extra.touch()
+    assert cache.load() is None
+    with pytest.raises(OSError, match="Incomplete ZeroTTS runtime"):
+        zerotts_engine._load_zerotts_candidate(alias)
+    extra.unlink()
+    assert cache.load() == "high"
+
+
+def test_unreadable_fallback_and_transient_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permission failures are stable, but transient I/O must preserve the old selection."""
+    primary = tmp_path / "primary.so"
+    fallback = tmp_path / "fallback.so"
+    primary.touch()
+    fallback.touch()
+    monkeypatch.setattr(
+        zerotts_engine,
+        "get_zerotts_candidate_lib_paths",
+        lambda: [("primary", primary), ("fallback", fallback)],
+    )
+    cache = presets.PresetCache(tmp_path / "preset.json", "test")
+    original = Mock(wraps=Path.open)
+
+    def restricted(path: Path, *args: object, **kwargs: object) -> object:
+        """Simulate an unreadable file even when running as root."""
+        if path == fallback:
+            raise PermissionError
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", restricted)
+        cache.save(ZeroTtsQuality.HIGH)
+        assert cache.load() == "high"
+    assert cache.load() is None
+    cache.save(ZeroTtsQuality.HIGH)
+    with monkeypatch.context() as patch:
+        patch.setattr(presets, "_library_digest", Mock(side_effect=OSError("I/O error")))
+        assert cache.load() is None
+    cache.save(ZeroTtsQuality.LOW)
+    assert presets.PresetCache(cache.path, "test").load() == "high"
 
 
 @pytest.mark.parametrize(
@@ -154,7 +229,88 @@ def test_benchmark(
     channel.recv.return_value = pair
     prior = ZeroTtsQuality(previous) if previous else None
     assert presets.benchmark(channel, ZeroTtsQuality(current), prior) == expected
-    channel.send.assert_called_once_with(current)
+    downgrade = (current, expected) in {("ultra", "high"), ("high", "balanced"), ("medium", "low")}
+    assert channel.send.call_count == (2 if downgrade else 1)
+    assert all(call.args == (current,) for call in channel.send.call_args_list)
+
+
+@pytest.mark.parametrize(("third", "expected"), [((0.55, 0.2), "medium"), ((0.7, 0.51), "low")])
+def test_confirm_downgrade(third: tuple[float, float], expected: str) -> None:
+    """One noisy round cannot force a downgrade or trigger an optimistic upgrade."""
+    channel = Mock()
+    channel.recv.side_effect = [(1.1, 0.3), (0.55, 0.2), third]
+    assert presets.benchmark(channel, ZeroTtsQuality.MEDIUM, None) == expected
+    assert [call.args[0] for call in channel.send.call_args_list] == ["medium"] * 3
+    assert [call.args[0] for call in channel.pause.call_args_list] == [2, 2]
+
+
+def test_cpu_ticks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Include I/O wait in total pressure and avoid counting guest time twice."""
+    samples = [StringIO("cpu 10 1 4 75 5 1 2 2 9 1\n"), StringIO("cpu bad\n"), OSError()]
+    monkeypatch.setattr(Path, "open", Mock(side_effect=samples))
+    assert presets._cpu_ticks() == (100, 75)
+    assert presets._cpu_ticks() is None
+    assert presets._cpu_ticks() is None
+
+
+def test_cpu_affinity_counters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Busy and idle cpusets must be measured independently of aggregate load."""
+    data = "cpu 100 0 0 900\ncpu0 100 0 0 0\ncpu1 0 0 0 100\ncpu3 0 0 0 100\n"
+    monkeypatch.setattr(Path, "open", Mock(side_effect=lambda **_: StringIO(data)))
+    assert presets._cpu_ticks({0}) == (100, 0)
+    assert presets._cpu_ticks({1, 3}) == (200, 200)
+    assert presets._cpu_ticks({0, 2}) is None
+    assert presets._cpu_ticks(None) == (1000, 900)
+
+
+@pytest.mark.parametrize(
+    ("idle", "settled", "seconds"),
+    [
+        ([81, 81, 81], True, 3),
+        ([90, 90, 80, 95, 95, 95], True, 6),
+        ([50] * 20, False, 20),
+        ([79, 81] * 10, False, 20),
+    ],
+)
+def test_cooldown(
+    monkeypatch: pytest.MonkeyPatch, idle: list[int], settled: bool, seconds: int
+) -> None:
+    """Only three consecutive samples below 20 percent end the wait early."""
+    samples = [(100 * i, sum(idle[:i])) for i in range(len(idle) + 1)]
+    monkeypatch.setattr(presets, "_cpu_ticks", Mock(side_effect=samples))
+    pause = Mock()
+    monkeypatch.setattr(presets._Channel, "pause", pause)
+    expected = CooldownStatus.SETTLED if settled else CooldownStatus.BUSY
+    assert presets._Channel(Mock()).wait_for_idle() == expected
+    assert [call.args[0] for call in pause.call_args_list] == [1] * seconds
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_cooldown_sample_gap(monkeypatch: pytest.MonkeyPatch, recover: bool) -> None:
+    """Do not join quiet intervals across a gap or classify lost counters as idle."""
+    samples = [(0, 0), (100, 25), (200, 120), (300, 215), None]
+    samples.extend([(500, 400), (600, 490), (700, 580), (800, 670)] if recover else [None] * 16)
+    ticks = Mock(side_effect=samples)
+    monkeypatch.setattr(presets, "_cpu_count_affinity_set", lambda: {2})
+    monkeypatch.setattr(presets, "_cpu_ticks", ticks)
+    monkeypatch.setattr(presets._Channel, "pause", Mock())
+    expected = CooldownStatus.SETTLED if recover else CooldownStatus.INTERRUPTED
+    assert presets._Channel(Mock()).wait_for_idle() == expected
+    assert ticks.call_count == len(samples)
+    assert all(call.args == ({2},) for call in ticks.call_args_list)
+
+
+def test_cooldown_without_counters_and_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a short cancellable fallback on hosts without procfs."""
+    monkeypatch.setattr(presets, "_cpu_ticks", Mock(return_value=None))
+    stop = Mock()
+    stop.wait.return_value = False
+    channel = presets._Channel(Mock(), stop)
+    assert channel.wait_for_idle() == CooldownStatus.UNAVAILABLE
+    stop.wait.assert_called_once_with(3)
+    stop.wait.return_value = True
+    with pytest.raises(presets.CalibrationStoppedError):
+        channel.wait_for_idle()
 
 
 def test_stream_measurement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -193,11 +349,12 @@ def test_cpu_prediction(variant: str, cores: int, expected: str) -> None:
     ("times", "order", "selected"),
     [
         ([0.7], [14], "balanced"),
-        ([0.9, 0.55], [14, 12], "medium"),
-        ([0.9, 0.9, 0.75], [14, 12, 10], "low"),
-        ([0.5, 0.95], [14, 16], "balanced"),
+        ([0.9, 0.9, 0.55], [14, 14, 12], "medium"),
+        ([0.9, 0.9, 0.9, 0.9, 0.75], [14, 14, 12, 12, 10], "low"),
+        ([0.9, 0.9, 0.85, 0.72, 0.73], [14, 14, 12, 12, 12], "medium"),
+        ([0.5, 0.95, 0.95], [14, 16, 16], "balanced"),
         ([0.5, 0.6, 0.7], [14, 16, 16], "ultra"),
-        ([0.5, 0.6, 0.9], [14, 16, 16], "high"),
+        ([0.5, 0.6, 0.9, 0.9], [14, 16, 16, 16], "high"),
     ],
 )
 async def test_directional_search(
@@ -207,7 +364,7 @@ async def test_directional_search(
     order: list[int],
     selected: str,
 ) -> None:
-    """Start in the middle, stop on target and never benchmark a preset twice."""
+    """Confirm slow rounds within a tier and stop on target or reversal."""
     config = ServerConfig.from_env({"TTS_ENGINE": "zerotts", "ZEROTTS_QUALITY": "balanced"})
     cache = presets.PresetCache(tmp_path / "preset.json", "test")
 
@@ -248,6 +405,7 @@ async def test_directional_search(
     assert engine.max_codebooks == presets.resolve_quality_codebooks(selected)
     depths = [presets.resolve_quality_codebooks(c.args[0]) for c in channel.send.call_args_list]
     assert depths == order
+    channel.wait_for_idle.assert_called_once_with()
 
 
 def _candidate(tmp_path: Path, quality: str) -> presets.Candidate:
@@ -257,6 +415,58 @@ def _candidate(tmp_path: Path, quality: str) -> presets.Candidate:
     res = ZeroTtsModelResolution(spec, tmp_path / config.zerotts_model)
     paths = ModelDownloadResult(tmp_path, tmp_path, zerotts_resolution=res)
     return presets.Candidate(config, paths)
+
+
+@pytest.mark.parametrize("downgrade", [True, False])
+@pytest.mark.parametrize("status", list(CooldownStatus))
+def test_busy_host_cache_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, downgrade: bool, status: CooldownStatus
+) -> None:
+    """A busy host can serve a lower tier without making the downgrade permanent."""
+    start = _candidate(tmp_path, "medium")
+    channel = Mock(int8=True)
+    channel.wait_for_idle.return_value = status
+    channel.recv.side_effect = [(0.9, 0.2)] * (2 if downgrade else 0) + [(0.72, 0.2)]
+    session = Mock(return_value=nullcontext(channel))
+    monkeypatch.setattr(presets, "_session", session)
+    cache = presets.PresetCache(tmp_path / "preset.json", "test")
+    result = presets.select_preset(start, 4, cache, Mock())
+    assert result.selected.quality == ("low" if downgrade else "medium")
+    assert result.fallback is (start if downgrade else None)
+    unreliable = status in (
+        CooldownStatus.BUSY,
+        CooldownStatus.INTERRUPTED,
+        CooldownStatus.UNAVAILABLE,
+    )
+    assert result.persist == (not downgrade or not unreliable)
+    presets.select_preset(start, 4, replace(cache, saved=start.quality), Mock())
+    session.assert_called_once()
+    channel.wait_for_idle.assert_called_once_with()
+
+
+@pytest.mark.parametrize("confirmation", [False, True])
+def test_cancel_while_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation: bool
+) -> None:
+    """Cancellation during sampling or confirmation closes the worker without fallback."""
+    start = _candidate(tmp_path, "medium")
+    stop = Mock()
+    stop.is_set.return_value = False
+    stop.wait.side_effect = [False, False, False, True] if confirmation else [True]
+    channel = presets._Channel(Mock(), stop, int8=True)
+    session = MagicMock()
+    session.__enter__.return_value = channel
+    session.__exit__.return_value = False
+    monkeypatch.setattr(presets, "_session", Mock(return_value=session))
+    monkeypatch.setattr(presets._Channel, "recv", Mock(return_value=(0.9, 0.2)))
+    samples = [(100 * i, 95 * i) for i in range(4)]
+    monkeypatch.setattr(presets, "_cpu_ticks", Mock(side_effect=samples))
+    cache = presets.PresetCache(tmp_path / "preset.json", "test")
+    with pytest.raises(presets.CalibrationStoppedError):
+        presets.select_preset(start, 4, cache, Mock(), stop)
+    stop.wait.assert_called_with(2 if confirmation else 1)
+    session.__exit__.assert_called_once()
+    assert not cache.path.exists()
 
 
 def _stalled_worker(sock: socket.socket, *args: object) -> None:
@@ -351,21 +561,26 @@ def test_cached_substitution_and_codec_fallback(
     assert selected.selected.effective_config(engine).zerotts_quality == "custom"
 
 
+@pytest.mark.parametrize("round_number", [1, 2, 3])
 def test_timeout_discards_session_and_steps_down(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, round_number: int
 ) -> None:
     """A stalled probe is never reused for another depth or for serving."""
     start = _candidate(tmp_path, "balanced")
     blocked = Mock(int8=True)
-    blocked.recv.side_effect = [(0.9, 0.2), TimeoutError()]
+    prior = [(0.9, 0.2), (0.7, 0.2)][: round_number - 1]
+    blocked.recv.side_effect = [(0.9, 0.2), (0.9, 0.2), *prior, TimeoutError()]
     replacement = Mock(int8=True)
     replacement.recv.return_value = (0.7, 0.2)
     session = Mock(side_effect=[nullcontext(blocked), nullcontext(replacement)])
     monkeypatch.setattr(presets, "_session", session)
     cache = presets.PresetCache(tmp_path / "preset.json", "test")
+    cache.save(ZeroTtsQuality.HIGH)
     result = presets.select_preset(start, 4, cache, Mock())
     assert result.selected.quality == "low"
-    assert result.persist
+    assert not result.persist
+    assert cache.load() == "high"
+    assert blocked.recv.call_count == 2 + round_number
     replacement.send.assert_called_once_with("low")
 
 
@@ -423,14 +638,12 @@ def test_fixed_depth_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.parametrize("q8_only", [True, False])
-def test_fixed_depth_measured_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, q8_only: bool
-) -> None:
+def test_fixed_depth_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, q8_only: bool) -> None:
     """Do not walk nonexistent smaller depths, even if full depth is slow."""
     low = _candidate(tmp_path, "low")
     start = presets.Candidate(low.config, _candidate(tmp_path, "ultra").paths) if q8_only else low
     channel = Mock(int8=not q8_only, adjustable=False)
-    channel.recv.side_effect = [(1.0, 0.3)]
+    channel.recv.side_effect = [(1.0, 0.3), TimeoutError()]
     monkeypatch.setattr(presets, "_session", Mock(return_value=nullcontext(channel)))
     cache = presets.PresetCache(tmp_path / "preset.json", "test")
     selected = presets.select_preset(start, 1, cache, Mock())
@@ -438,6 +651,24 @@ def test_fixed_depth_measured_once(
     assert selected.selected.config.zerotts_max_codebooks == 16
     assert selected.persist != q8_only
     channel.send.assert_called_once_with(selected.selected.quality)
+    channel.pause.assert_not_called()
+
+
+def test_fixed_q8_can_switch_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Confirm a slow fixed Q8 tier before switching to a distinct Q4 model."""
+    ultra = _candidate(tmp_path, "ultra")
+    high = _candidate(tmp_path, "high")
+    q8 = Mock(int8=False, adjustable=False)
+    q8.recv.side_effect = [(0.9, 0.2), (0.95, 0.2)]
+    q4 = Mock(int8=True, adjustable=False)
+    q4.recv.return_value = (0.7, 0.2)
+    session = Mock(side_effect=[nullcontext(q8), nullcontext(q4)])
+    monkeypatch.setattr(presets, "_session", session)
+    cache = presets.PresetCache(tmp_path / "preset.json", "test")
+    result = presets.select_preset(ultra, 4, cache, Mock(return_value=high.paths))
+    assert result.selected.quality == "high"
+    assert q8.recv.call_count == 2
+    q4.send.assert_called_once_with("high")
 
 
 def _blocked_transfer(config: ServerConfig) -> ModelDownloadResult:
@@ -699,17 +930,18 @@ async def test_no_retry_of_failed_alternative(
 def test_ultra_offline_tries_smaller_q8_depth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: tuple[float, float] | TimeoutError
 ) -> None:
-    """When Q4 is missing, reduce Q8 depth without repeating the 16-book probe."""
+    """When Q4 is missing, reduce Q8 depth after confirmation or timeout."""
     ultra = _candidate(tmp_path, "ultra")
     cache = presets.PresetCache(tmp_path / "preset.json", "test")
     channel = Mock(int8=False)
-    channel.recv.side_effect = [first, (0.4, 0.1)]
+    rounds = 1 if isinstance(first, TimeoutError) else 2
+    channel.recv.side_effect = [first] * rounds + [(0.4, 0.1)]
     monkeypatch.setattr(presets, "_session", Mock(return_value=nullcontext(channel)))
     result = presets.select_preset(ultra, 4, cache, Mock(return_value=ultra.paths))
     assert result.selected.config.zerotts_max_codebooks == 14
     assert result.selected.config.zerotts_model == ultra.config.zerotts_model
     assert not result.persist
-    assert channel.send.call_count == 2
+    assert channel.send.call_count == rounds + 1
 
 
 async def test_saved_int8_unavailable_recalibrates(
@@ -720,7 +952,7 @@ async def test_saved_int8_unavailable_recalibrates(
     cache = presets.PresetCache(tmp_path / "preset.json", "test", high.quality)
     cache.save(high.quality)
     channel = Mock(int8=False)
-    channel.recv.side_effect = [(0.9, 0.4), (0.72, 0.3)]
+    channel.recv.side_effect = [(0.9, 0.4), (0.9, 0.4), (0.72, 0.3)]
     monkeypatch.setattr(presets, "_session", Mock(return_value=nullcontext(channel)))
     engines = [
         Mock(

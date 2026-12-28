@@ -665,6 +665,15 @@ def _unload_cdll(lib: ctypes.CDLL) -> None:
             lib.__dict__["_handle"] = None
 
 
+def zerotts_runtime_dependencies(directory: Path) -> tuple[list[Path], list[str]]:
+    """Return expected local GGML paths and missing names, or two empty lists if standalone."""
+    paths = [directory / name for name in _ZEROTTS_RUNTIME_DEPENDENCIES]
+    missing = [path.name for path in paths if not path.is_file()]
+    if len(missing) == len(paths) and not any(directory.glob("libggml*.so*")):
+        return [], []
+    return paths, missing
+
+
 def _load_zerotts_candidate(candidate: Path) -> ctypes.CDLL:
     """Load a ZeroTTS library with GGML dependencies from the same variant directory.
 
@@ -689,21 +698,15 @@ def _load_zerotts_candidate(candidate: Path) -> ctypes.CDLL:
         OSError: If loading the candidate or any required dependency fails.
     """
     resolved_candidate = candidate.resolve()
-    dependency_paths = [resolved_candidate.parent / name for name in _ZEROTTS_RUNTIME_DEPENDENCIES]
-    existing_deps = [path for path in dependency_paths if path.is_file()]
-    missing_deps = [
-        name
-        for path, name in zip(dependency_paths, _ZEROTTS_RUNTIME_DEPENDENCIES, strict=False)
-        if not path.is_file()
-    ]
-    if (existing_deps or any(resolved_candidate.parent.glob("libggml*.so*"))) and missing_deps:
+    dependency_paths, missing_deps = zerotts_runtime_dependencies(resolved_candidate.parent)
+    if missing_deps:
         missing_names = ", ".join(missing_deps)
         raise OSError(
             f"Incomplete ZeroTTS runtime dependencies for {resolved_candidate}: "
             f"missing {missing_names}"
         )
 
-    if existing_deps:
+    if dependency_paths:
         loaded_dependencies: list[ctypes.CDLL] = []
         try:
             loaded_dependencies.extend(
