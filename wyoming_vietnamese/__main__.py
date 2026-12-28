@@ -903,6 +903,9 @@ async def run_server(
     _configure_logging(server_config.log_level)
     resources = detect_device_resources()
     memory_cache_limits = resources.ram_cache_limits()
+    server_config.cache_dir.mkdir(parents=True, exist_ok=True)
+    server_config.download_dir.mkdir(parents=True, exist_ok=True)
+    server_config, calibration = prepare_preset(server_config, resources, cpu_threads)
     voice_usage_store = RecentVoiceStore(server_config.cache_dir / "recent_tts_voices.json")
     recent_voice_names = await asyncio.to_thread(voice_usage_store.get_recent)
     active_voices = _select_loaded_voices(
@@ -919,13 +922,12 @@ async def run_server(
         cpu_threads,
         cache_ram_bytes,
         stt_engine=server_config.stt_engine,
+        tts_model=(
+            server_config.zerotts_model if server_config.tts_engine == TtsEngine.ZEROTTS else None
+        ),
     )
     _log_selected_voices(active_voices, server_config.tts_voices, str(resources.tier))
     _LOGGER.info("Starting Wyoming Vietnamese server initialization")
-
-    server_config.cache_dir.mkdir(parents=True, exist_ok=True)
-    server_config.download_dir.mkdir(parents=True, exist_ok=True)
-    server_config, calibration = prepare_preset(server_config, resources, cpu_threads)
     _log_startup_configuration(server_config, cpu_threads, stt_model)
 
     try:

@@ -26,6 +26,30 @@ def test_classify_memory_tier(memory_bytes: int | None, expected: DeviceTier) ->
     assert resources._classify(memory_bytes) is expected
 
 
+@pytest.mark.parametrize(
+    ("memory_mib", "expected_mib"),
+    [
+        (512, 256),
+        (1_024, 256),
+        (2_048, 305),
+        (2_918, 392),
+        (4_096, 510),
+        (6_144, 714),
+        (8_192, 919),
+        (16_384, 1_124),
+        (32_768, 1_124),
+    ],
+)
+def test_system_reserve_scales_with_percentage_floor_and_cap(
+    memory_mib: int,
+    expected_mib: int,
+) -> None:
+    """Scale reserve as 10% of RAM plus 100 MiB eviction floor, capped and floored."""
+    assert resources._system_reserve_bytes(memory_mib * 1024**2) == expected_mib * 1024**2
+    assert resources._system_reserve_bytes(None) == 256 * 1024**2
+    assert resources._system_reserve_bytes(0) == 256 * 1024**2
+
+
 def test_read_memory_limit_ignores_invalid_and_unlimited_values(tmp_path: Path) -> None:
     """Read finite positive cgroup memory limits and ignore invalid sentinels."""
     limit_path = tmp_path / "memory.limit"
@@ -168,32 +192,70 @@ def test_device_resource_policy_scales_voice_and_cache_limits() -> None:
 
 
 @pytest.mark.parametrize(
-    ("engine", "voice_count", "device_memory_gib", "ram_cache_mib", "expected_mib"),
+    (
+        "stt_engine",
+        "tts_engine",
+        "voice_count",
+        "tts_model",
+        "device_memory_gib",
+        "ram_cache_mib",
+        "expected_mib",
+    ),
     [
-        ("nghitts", 1, 1, 16, 572),
-        ("nghitts", 5, 4, 64, 1_276),
-        ("nghitts", 5, 16, 512, 2_236),
-        ("zerotts", 1, 4, 64, 1_276),
-        ("zerotts", 8, 16, 512, 2_236),
+        ("zipformer", "nghitts", 1, None, 16, 64, 1_508),
+        ("gipformer", "nghitts", 1, None, 16, 64, 1_556),
+        ("zipformer", "nghitts", 2, None, 16, 0, 1_540),
+        ("zipformer", "nghitts", 5, None, 1, 16, 592),
+        ("zipformer", "nghitts", 5, None, 4, 64, 990),
+        ("zipformer", "nghitts", 5, None, 16, 512, 2_340),
+        ("zipformer", "zerotts", 1, None, 16, 64, 1_860),
+        ("gipformer", "zerotts", 1, None, 4, 64, 1_294),
+        ("zipformer", "zerotts", 1, "zerotts-q8_0.gguf", 16, 64, 1_940),
+        ("gipformer", "zerotts", 1, "zerotts-q8_0.gguf", 1, 0, 1_056),
+        ("zipformer", "zerotts", 8, None, 16, 512, 2_308),
     ],
 )
-def test_minimum_startup_memory_includes_engine_estimate_and_reserve(
-    engine: str,
+def test_minimum_startup_memory_estimates_whole_service_by_startup_config(
+    stt_engine: str,
+    tts_engine: str,
     voice_count: int,
+    tts_model: str | None,
     device_memory_gib: int,
     ram_cache_mib: int,
     expected_mib: int,
 ) -> None:
-    """Estimate each engine's measured memory footprint plus other-service headroom."""
+    """Estimate service peak, resident-voice cap, RAM cache, and system reserve."""
     assert (
         resources.minimum_startup_memory_bytes(
-            engine,
+            tts_engine,
             voice_count,
             device_memory_gib * 1024**3,
             ram_cache_mib * 1024**2,
+            stt_engine=stt_engine,
+            tts_model=tts_model,
         )
         == expected_mib * 1024**2
     )
+
+
+def test_minimum_startup_memory_rejects_unknown_engine_pair() -> None:
+    """Reject unsupported STT/TTS configurations instead of reporting a generic estimate."""
+    with pytest.raises(ValueError, match="Unsupported STT/TTS engine pair"):
+        resources.minimum_startup_memory_bytes(
+            "unknown-tts",
+            1,
+            16 * 1024**3,
+            0,
+            stt_engine="zipformer",
+        )
+    with pytest.raises(ValueError, match="Unsupported STT/TTS engine pair"):
+        resources.minimum_startup_memory_bytes(
+            "nghitts",
+            1,
+            16 * 1024**3,
+            0,
+            stt_engine="unknown-stt",
+        )
 
 
 @pytest.mark.parametrize(
@@ -526,7 +588,13 @@ def test_warn_if_weak_device_reports_s912_weak_arm_and_guidance(
     assert "physical_cpu_count=8" in caplog.text
     assert "cpu_threads=8" in caplog.text
     assert "stt_engine=zipformer" in caplog.text
-    assert "estimated_tts_minimum_mb=876" in caplog.text
+    assert "tts_engine=nghitts" in caplog.text
+    assert "tts_model=default" in caplog.text
+    assert "estimated_service_mb=320" in caplog.text
+    assert "ram_cache_max_mb=64" in caplog.text
+    assert "system_reserve_mb=392" in caplog.text
+    assert "required_available_mb=776" in caplog.text
+    assert "estimated_tts_minimum_mb" not in caplog.text
     assert "without a Python traceback" in caplog.text
     assert "reduce CPU_THREADS" not in caplog.text
     assert "move the service to stronger hardware if problems persist" in caplog.text
@@ -538,7 +606,7 @@ def test_warn_if_weak_device_reports_low_available_memory_without_thread_advice(
     """Warn on low memory without blaming threads on a strong CPU."""
     device = DeviceResources(
         8,
-        512 * 1024**2,
+        320 * 1024**2,
         16 * 1024**3,
         DeviceTier.STRONG,
         "x86_64",
@@ -551,6 +619,101 @@ def test_warn_if_weak_device_reports_low_available_memory_without_thread_advice(
     assert "stt_engine=unknown" in caplog.text
     assert "reduce CPU_THREADS" not in caplog.text
     assert "reduce voice/cache/audio load or free memory" in caplog.text
+    assert "without a Python traceback" in caplog.text
+
+
+def test_warn_if_weak_device_reports_estimate_for_configured_pair_and_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Report the estimate for the active STT/TTS pair and ZeroTTS model variant."""
+    device = DeviceResources(
+        8,
+        1024**2,
+        2918 * 1024**2,
+        DeviceTier.AVERAGE,
+        "aarch64",
+        "compat",
+        True,
+        8,
+    )
+    for tts_engine, tts_model, service_mib, required_mib in (
+        ("zerotts", "zerotts-q4-hybrid.gguf", 672, 1_128),
+        ("zerotts", "zerotts-q8_0.gguf", 752, 1_208),
+    ):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=resources.__name__):
+            resources.warn_if_weak_device(
+                device,
+                tts_engine,
+                1,
+                4,
+                64 * 1024**2,
+                stt_engine="zipformer",
+                tts_model=tts_model,
+            )
+        assert f"tts_model={tts_model}" in caplog.text
+        assert f"estimated_service_mb={service_mib}" in caplog.text
+        assert "system_reserve_mb=392" in caplog.text
+        assert f"required_available_mb={required_mib}" in caplog.text
+
+
+def test_warn_if_weak_device_applies_nghitts_resident_voice_cap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cap NghiTTS resident-voice memory to the average-tier limit of two voices."""
+    device = DeviceResources(
+        8,
+        700 * 1024**2,
+        4 * 1024**3,
+        DeviceTier.AVERAGE,
+        "x86_64",
+        "avx2",
+        False,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "nghitts",
+            5,
+            8,
+            64 * 1024**2,
+            stt_engine="zipformer",
+        )
+    assert "voices=2" in caplog.text
+    assert "estimated_service_mb=416" in caplog.text
+    assert "ram_cache_max_mb=64" in caplog.text
+    assert "system_reserve_mb=510" in caplog.text
+    assert "required_available_mb=990" in caplog.text
+    assert "Weak hardware detected (low available RAM)" in caplog.text
+
+
+def test_warn_if_weak_device_predicts_crash_below_service_and_system_reserve(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Predict OOM risk when available RAM covers service RSS but not system reserve."""
+    device = DeviceResources(
+        8,
+        700 * 1024**2,
+        2918 * 1024**2,
+        DeviceTier.AVERAGE,
+        "aarch64",
+        "compat",
+        True,
+        8,
+    )
+    with caplog.at_level("WARNING", logger=resources.__name__):
+        resources.warn_if_weak_device(
+            device,
+            "nghitts",
+            1,
+            8,
+            64 * 1024**2,
+            stt_engine="zipformer",
+        )
+    assert "estimated_service_mb=320" in caplog.text
+    assert "system_reserve_mb=392" in caplog.text
+    assert "required_available_mb=776" in caplog.text
+    assert "Weak hardware detected (weak CPU, low available RAM" in caplog.text
     assert "without a Python traceback" in caplog.text
 
 

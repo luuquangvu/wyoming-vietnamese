@@ -251,9 +251,16 @@ def test_parse_cpuinfo_cores_and_processors() -> None:
 def test_count_physical_cores_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test physical core counting on Linux."""
     cpuinfo_file = tmp_path / "cpuinfo"
+    missing_sysfs = tmp_path / "missing-sysfs"
     monkeypatch.setattr(
         "wyoming_vietnamese.cpu.Path",
-        lambda p: cpuinfo_file if p == "/proc/cpuinfo" else Path(p),
+        lambda p: (
+            cpuinfo_file
+            if p == "/proc/cpuinfo"
+            else missing_sysfs
+            if p == "/sys/devices/system/cpu"
+            else Path(p)
+        ),
     )
 
     with pytest.raises(ValueError, match="not found"):
@@ -268,12 +275,116 @@ def test_count_physical_cores_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     arm_content = "processor : 0\n\nprocessor : 1\n\n"
     cpuinfo_file.write_text(arm_content, encoding="utf-8")
+    monkeypatch.setattr("wyoming_vietnamese.cpu.platform.machine", lambda: "x86_64")
     with pytest.raises(ValueError, match="could not find any physical core"):
         _count_physical_cores_linux()
+
+    monkeypatch.setattr("wyoming_vietnamese.cpu.platform.machine", lambda: "aarch64")
+    with pytest.raises(ValueError, match="could not find any physical core"):
+        _count_physical_cores_linux()
+
+    arm_marked_content = (
+        "processor : 0\nCPU implementer : 0x41\nCPU part : 0xd03\n\n"
+        "processor : 1\nCPU implementer : 0x41\nCPU part : 0xd03\n\n"
+    )
+    cpuinfo_file.write_text(arm_marked_content, encoding="utf-8")
+    assert _count_physical_cores_linux() == 2
+    assert _count_physical_cores_linux(cpu_set={1}) == 1
+
+    monkeypatch.setattr("wyoming_vietnamese.cpu.platform.machine", lambda: "x86_64")
+    assert _count_physical_cores_linux() == 2
 
     cpuinfo_file.write_text("bogus info\n", encoding="utf-8")
     with pytest.raises(ValueError, match="could not find any physical core"):
         _count_physical_cores_linux()
+
+
+@pytest.mark.parametrize("arm_part", ["0xd06", "0xd43", "0xd4a"])
+def test_count_physical_cores_linux_rejects_smt_arm_without_sysfs_topology(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arm_part: str,
+) -> None:
+    """Keep SMT-capable ARM core count unknown when sysfs topology is missing."""
+    cpuinfo_file = tmp_path / "cpuinfo"
+    cpuinfo_file.write_text(
+        f"processor : 0\nCPU implementer : 0x41\nCPU part : {arm_part}\n\n"
+        f"processor : 1\nCPU implementer : 0x41\nCPU part : {arm_part}\n\n",
+        encoding="utf-8",
+    )
+    missing_sysfs = tmp_path / "missing-sysfs"
+    monkeypatch.setattr(
+        "wyoming_vietnamese.cpu.Path",
+        lambda p: (
+            cpuinfo_file
+            if p == "/proc/cpuinfo"
+            else missing_sysfs
+            if p == "/sys/devices/system/cpu"
+            else Path(p)
+        ),
+    )
+    monkeypatch.setattr("wyoming_vietnamese.cpu.platform.machine", lambda: "aarch64")
+    with pytest.raises(ValueError, match="could not find any physical core"):
+        _count_physical_cores_linux()
+
+    monkeypatch.setattr("wyoming_vietnamese.cpu.sys.platform", "linux")
+    assert _count_physical_cores() is None
+
+
+def test_count_physical_cores_linux_uses_sysfs_smt_topology(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Collapse SMT sibling threads using sysfs topology on any architecture."""
+    cpuinfo_file = tmp_path / "cpuinfo"
+    cpuinfo_file.write_text(
+        "".join(f"processor : {cpu}\n\n" for cpu in range(4)),
+        encoding="utf-8",
+    )
+    sysfs_root = tmp_path / "cpu"
+    for cpu, siblings in ((0, "0,2\n"), (1, "1,3\n"), (2, "0,2\n"), (3, "1,3\n")):
+        topology = sysfs_root / f"cpu{cpu}" / "topology"
+        topology.mkdir(parents=True)
+        (topology / "core_cpus_list").write_text(siblings, encoding="ascii")
+    monkeypatch.setattr(
+        "wyoming_vietnamese.cpu.Path",
+        lambda p: (
+            cpuinfo_file
+            if p == "/proc/cpuinfo"
+            else sysfs_root
+            if p == "/sys/devices/system/cpu"
+            else Path(p)
+        ),
+    )
+
+    assert _count_physical_cores_linux() == 2
+    assert _count_physical_cores_linux(cpu_set={0, 1}) == 2
+    assert _count_physical_cores_linux(cpu_set={0, 2}) == 1
+
+    sysfs_root_legacy = tmp_path / "cpu-legacy"
+    for cpu, siblings in ((0, "0,2\n"), (1, "1,3\n"), (2, "0,2\n"), (3, "1,3\n")):
+        topology = sysfs_root_legacy / f"cpu{cpu}" / "topology"
+        topology.mkdir(parents=True)
+        (topology / "thread_siblings_list").write_text(siblings, encoding="ascii")
+    monkeypatch.setattr(
+        "wyoming_vietnamese.cpu.Path",
+        lambda p: (
+            cpuinfo_file
+            if p == "/proc/cpuinfo"
+            else sysfs_root_legacy
+            if p == "/sys/devices/system/cpu"
+            else Path(p)
+        ),
+    )
+    assert _count_physical_cores_linux() == 2
+
+    cpuinfo_file.write_text(
+        "".join(
+            f"processor : {cpu}\nCPU implementer : 0x41\nCPU part : 0xd4a\n\n" for cpu in range(4)
+        ),
+        encoding="utf-8",
+    )
+    assert _count_physical_cores_linux() == 2
 
 
 def test_count_physical_cores_darwin(monkeypatch: pytest.MonkeyPatch) -> None:
