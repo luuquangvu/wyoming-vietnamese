@@ -38,6 +38,7 @@ from .const import (
     TtsEngine,
     TtsProvider,
     ZeroTtsCodebook,
+    ZeroTtsFile,
     ZeroTtsQuality,
 )
 from .cpu import resolve_cpu_threads
@@ -884,7 +885,7 @@ async def _start_tts(
     elif calibration is not None:
         if selection.persist and chosen is selection.selected:
             calibration.save(chosen.quality)
-        _LOGGER.info("ZeroTTS auto selected preset: %s", actual)
+        _LOGGER.info("ZeroTTS auto selected preset: %s model=%s", actual, resolution.gguf_path.name)
     return effective, engine, resolution
 
 
@@ -915,6 +916,14 @@ async def run_server(
         resources.max_tts_voices,
     )
     cache_ram_bytes = memory_cache_limits[1] if server_config.tts_cache_enabled else 0
+    estimate_model = None
+    if server_config.tts_engine == TtsEngine.ZEROTTS:
+        # Fresh calibration can load Ultra even when the starting preset uses Q4.
+        estimate_model = (
+            ZeroTtsFile.Q8_0_GGUF_MODEL
+            if calibration is not None and calibration.saved is None
+            else server_config.zerotts_model
+        )
     warn_if_weak_device(
         resources,
         server_config.tts_engine,
@@ -922,9 +931,7 @@ async def run_server(
         cpu_threads,
         cache_ram_bytes,
         stt_engine=server_config.stt_engine,
-        tts_model=(
-            server_config.zerotts_model if server_config.tts_engine == TtsEngine.ZEROTTS else None
-        ),
+        tts_model=estimate_model,
     )
     _log_selected_voices(active_voices, server_config.tts_voices, str(resources.tier))
     _LOGGER.info("Starting Wyoming Vietnamese server initialization")

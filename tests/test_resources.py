@@ -238,6 +238,26 @@ def test_minimum_startup_memory_estimates_whole_service_by_startup_config(
     )
 
 
+@pytest.mark.parametrize(("variant", "service_mib"), [("avx2", 752), ("compat", 672)])
+def test_automatic_model_memory(
+    monkeypatch: pytest.MonkeyPatch, variant: str, service_mib: int
+) -> None:
+    """Use the same CPU-dependent model as the download when calibration is bypassed."""
+    monkeypatch.setattr("wyoming_vietnamese.tts_model.detect_cpu_variant", lambda: variant)
+    for selector in ("auto", "default"):
+        required = resources.minimum_startup_memory_bytes(
+            "zerotts", 1, 1024**3, 0, tts_model=selector
+        )
+        assert required == (service_mib + 256) * 1024**2
+
+
+def test_missing_estimate_is_advisory(caplog: pytest.LogCaptureFixture) -> None:
+    """An unmeasured pair must not abort startup."""
+    device = DeviceResources(4, None, None, DeviceTier.WEAK, "arm64", "compat", True)
+    resources.warn_if_weak_device(device, "nghitts", 1, 4, 0, stt_engine="new-stt")
+    assert "Unsupported STT/TTS engine pair" in caplog.text
+
+
 def test_minimum_startup_memory_rejects_unknown_engine_pair() -> None:
     """Reject unsupported STT/TTS configurations instead of reporting a generic estimate."""
     with pytest.raises(ValueError, match="Unsupported STT/TTS engine pair"):

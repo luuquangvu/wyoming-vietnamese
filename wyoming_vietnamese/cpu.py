@@ -611,29 +611,22 @@ def _arm_cpuinfo_is_single_thread_per_core(content: str, cpu_ids: set[int]) -> b
         return False
 
     seen: set[int] = set()
-    processor: int | None = None
-    implementer: int | None = None
-    part: int | None = None
-
+    fields: dict[str, str] = {}
     for line in [*content.splitlines(), ""]:
-        if not line.strip():
-            if processor is not None and processor in cpu_ids:
-                if implementer != _ARM_IMPLEMENTER_ARM or part not in _ARM_SINGLE_THREAD_CPU_PARTS:
-                    return False
-                seen.add(processor)
-            processor = implementer = part = None
+        if line.strip():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip().lower()] = value
             continue
 
-        key, sep, value = line.partition(":")
-        if not sep:
-            continue
-        key_lower = key.strip().lower()
-        if key_lower == "processor":
-            processor = _parse_cpuinfo_int(value)
-        elif key_lower == "cpu implementer":
-            implementer = _parse_cpuinfo_int(value)
-        elif key_lower == "cpu part":
-            part = _parse_cpuinfo_int(value)
+        processor = _parse_cpuinfo_int(fields.get("processor", ""))
+        if processor is not None and processor in cpu_ids:
+            implementer = _parse_cpuinfo_int(fields.get("cpu implementer", ""))
+            part = _parse_cpuinfo_int(fields.get("cpu part", ""))
+            if implementer != _ARM_IMPLEMENTER_ARM or part not in _ARM_SINGLE_THREAD_CPU_PARTS:
+                return False
+            seen.add(processor)
+        fields.clear()
 
     return seen == cpu_ids
 
@@ -675,22 +668,23 @@ def _read_linux_core_siblings(cpu_id: int) -> frozenset[int] | None:
     return None
 
 
-def _count_physical_cores_sysfs(cpu_ids: set[int]) -> int | None:
+def _count_physical_cores_sysfs(cpu_ids: set[int], *, is_arm: bool) -> int | None:
     """Count distinct physical cores from kernel-exported sysfs CPU topology.
 
-    ``core_cpus_list``/``thread_siblings_list`` always groups SMT sibling threads
-    of the same physical core (including ARM cores that implement SMT), so the
-    number of unique sibling sets is the physical core count among these CPUs.
-    Returns None when topology information is unavailable for any requested CPU.
+    ARM kernels can initialize every sibling mask to just the CPU itself when
+    firmware topology is missing. Treat that case as unknown and let cpuinfo
+    confirm single-threaded parts. Check full masks before affinity filtering.
     """
     if not cpu_ids:
         return None
     sibling_sets: set[frozenset[int]] = set()
     for cpu_id in cpu_ids:
         siblings = _read_linux_core_siblings(cpu_id)
-        if siblings is None:
+        if siblings is None or cpu_id not in siblings:
             return None
         sibling_sets.add(siblings)
+    if is_arm and all(len(group) == 1 for group in sibling_sets):
+        return None
     return len(sibling_sets)
 
 
@@ -719,17 +713,14 @@ def _count_physical_cores_linux(cpu_set: set[int] | None = None) -> int:
 
     content = cpuinfo.read_text(encoding="utf-8", errors="replace")
     processors = _parse_cpuinfo_processors(content, cpu_set)
+    is_arm = _is_arm_architecture(platform.machine(), content)
+    if (sysfs_cores := _count_physical_cores_sysfs(processors, is_arm=is_arm)) is not None:
+        return sysfs_cores
+
     if cores := _parse_cpuinfo_cores(content, cpu_set):
         return len(cores)
 
-    if processors and (sysfs_cores := _count_physical_cores_sysfs(processors)) is not None:
-        return sysfs_cores
-
-    if (
-        processors
-        and _is_arm_architecture(platform.machine(), content)
-        and _arm_cpuinfo_is_single_thread_per_core(content, processors)
-    ):
+    if is_arm and _arm_cpuinfo_is_single_thread_per_core(content, processors):
         return len(processors)
 
     raise ValueError("could not find any physical core in /proc/cpuinfo")

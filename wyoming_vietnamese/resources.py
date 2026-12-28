@@ -20,6 +20,7 @@ from .cpu import (
     detect_cpu_variant,
     get_host_cpu_flags,
 )
+from .tts_model import normalize_zerotts_model
 
 _LOGGER = logging.getLogger(__name__)
 _GIB = 1024**3
@@ -329,6 +330,10 @@ def _system_reserve_bytes(device_memory_bytes: int | None) -> int:
     )
 
 
+class _MissingMemoryEstimateError(ValueError):
+    """An engine pair has no measured service memory estimate."""
+
+
 def _service_memory_components(
     tts_engine: str,
     voice_count: int,
@@ -348,7 +353,7 @@ def _service_memory_components(
     try:
         service_bytes = _SERVICE_MEMORY_ESTIMATES[(normalized_stt, normalized_tts)]
     except KeyError as err:
-        raise ValueError(
+        raise _MissingMemoryEstimateError(
             f"Unsupported STT/TTS engine pair for memory estimate: "
             f"stt_engine={stt_engine!r}, tts_engine={tts_engine!r}"
         ) from err
@@ -360,8 +365,12 @@ def _service_memory_components(
         if policy.max_tts_voices is not None:
             resident_voice_count = min(voice_count, policy.max_tts_voices)
         service_bytes += (resident_voice_count - 1) * _NGHITTS_ADDITIONAL_VOICE_BYTES
-    elif tts_model is not None and "q8" in tts_model.strip().lower():
-        service_bytes += _ZEROTTS_Q8_ADDITIONAL_BYTES
+    elif tts_model is not None:
+        model = tts_model.strip().lower()
+        if model in {"auto", "default"}:
+            model = normalize_zerotts_model(model) or model
+        if "q8" in Path(model).name:
+            service_bytes += _ZEROTTS_Q8_ADDITIONAL_BYTES
     return (
         service_bytes,
         ram_cache_bytes,
@@ -462,16 +471,20 @@ def warn_if_weak_device(
     estimate_stt_engine = (
         SttEngine.ZIPFORMER if stt_engine.strip().lower() == "unknown" else stt_engine
     )
-    service_bytes, ram_cache_bytes, system_reserve_bytes, resident_voice_count = (
-        _service_memory_components(
-            tts_engine,
-            voice_count,
-            resources.memory_capacity_bytes,
-            ram_cache_bytes,
-            stt_engine=estimate_stt_engine,
-            tts_model=tts_model,
+    try:
+        service_bytes, ram_cache_bytes, system_reserve_bytes, resident_voice_count = (
+            _service_memory_components(
+                tts_engine,
+                voice_count,
+                resources.memory_capacity_bytes,
+                ram_cache_bytes,
+                stt_engine=estimate_stt_engine,
+                tts_model=tts_model,
+            )
         )
-    )
+    except _MissingMemoryEstimateError as err:
+        _LOGGER.warning("Skipping startup resource estimate: %s", err)
+        return
     required_bytes = service_bytes + ram_cache_bytes + system_reserve_bytes
     available_bytes = resources.memory_bytes
     if available_bytes is None:

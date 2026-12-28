@@ -1178,9 +1178,12 @@ async def test_auto_calibration_precedes_listener_and_is_reused(
     monkeypatch.setattr(ClosableTTS, "max_codebooks", 14, raising=False)
     monkeypatch.setattr(ClosableTTS, "codec_int8", True, raising=False)
     monkeypatch.setattr(ClosableTTS, "gguf_path", resolution.gguf_path, raising=False)
+    warning = Mock()
+    monkeypatch.setattr(main_module, "warn_if_weak_device", warning)
     startup = asyncio.create_task(_run_configured_zerotts_server(tmp_path, monkeypatch, paths))
     try:
         await asyncio.wait_for(entered.wait(), 5)
+        assert warning.call_args.kwargs["tts_model"] == ZeroTtsFile.Q8_0_GGUF_MODEL
         listener = AsyncServer.from_uri
         assert isinstance(listener, Mock)
         listener.assert_not_called()
@@ -1195,6 +1198,7 @@ async def test_auto_calibration_precedes_listener_and_is_reused(
         assert init.call_args.kwargs["max_codebooks"] == depth
         expected = ZeroTtsFile.Q8_0_GGUF_MODEL if depth == 16 else ZeroTtsFile.Q4_HYBRID_GGUF_MODEL
         assert download.call_args.kwargs["zerotts_quant"] == expected
+        assert warning.call_args.kwargs["tts_model"] == expected
     probe.assert_called_once()
 
 

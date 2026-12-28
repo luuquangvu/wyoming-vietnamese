@@ -330,6 +330,14 @@ def test_count_physical_cores_linux_rejects_smt_arm_without_sysfs_topology(
     monkeypatch.setattr("wyoming_vietnamese.cpu.sys.platform", "linux")
     assert _count_physical_cores() is None
 
+    for cpu in (0, 1):
+        topology = missing_sysfs / f"cpu{cpu}" / "topology"
+        topology.mkdir(parents=True)
+        (topology / "core_cpus_list").write_text(str(cpu), encoding="ascii")
+    assert _count_physical_cores() is None
+    cpuinfo_file.write_text(cpuinfo_file.read_text().replace(arm_part, "0xd03"))
+    assert _count_physical_cores() == 2
+
 
 def test_count_physical_cores_linux_uses_sysfs_smt_topology(
     tmp_path: Path,
@@ -338,7 +346,8 @@ def test_count_physical_cores_linux_uses_sysfs_smt_topology(
     """Collapse SMT sibling threads using sysfs topology on any architecture."""
     cpuinfo_file = tmp_path / "cpuinfo"
     cpuinfo_file.write_text(
-        "".join(f"processor : {cpu}\n\n" for cpu in range(4)),
+        # Incomplete legacy topology must not override the full sibling masks.
+        "processor : 0\ncore id : 0\n\n" + "".join(f"processor : {cpu}\n\n" for cpu in range(1, 4)),
         encoding="utf-8",
     )
     sysfs_root = tmp_path / "cpu"
@@ -385,6 +394,7 @@ def test_count_physical_cores_linux_uses_sysfs_smt_topology(
         encoding="utf-8",
     )
     assert _count_physical_cores_linux() == 2
+    assert _count_physical_cores_linux(cpu_set={0, 1}) == 2
 
 
 def test_count_physical_cores_darwin(monkeypatch: pytest.MonkeyPatch) -> None:
