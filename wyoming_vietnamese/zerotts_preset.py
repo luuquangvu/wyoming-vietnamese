@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import multiprocessing
@@ -13,6 +14,7 @@ import threading
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from functools import partial
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -33,7 +35,7 @@ from .const import (
     ZeroTtsQuality,
     ZeroTtsVariant,
 )
-from .cpu import cpu_bandwidth_quota, detect_cpu_variant
+from .cpu import _cpu_count_affinity_set, cpu_bandwidth_quota, detect_cpu_variant
 from .download import ModelDownloadResult
 from .tts_model import (
     ZEROTTS_MODEL,
@@ -51,6 +53,10 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _MEASUREMENT_TIMEOUT = 30.0
 _STARTUP_TIMEOUT = 90.0
+_QUIET_SECONDS = 3
+_COOLDOWN_TIMEOUT = 20
+_BACKGROUND_CPU_LIMIT = 0.20
+_CONFIRMATION_PAUSE = 2.0
 _LIB_DIR = Path(__file__).resolve().parent.parent / "lib"
 _TIERS = (
     ZeroTtsQuality.ULTRA,
@@ -76,13 +82,14 @@ def with_preset(config: ServerConfig, quality: ZeroTtsQuality) -> ServerConfig:
     )
 
 
-@dataclass(frozen=True)
+@dataclass
 class PresetCache:
     """Persist a measured tier independently of synthesized audio and transient CPU load."""
 
     path: Path
     signature: str
     saved: ZeroTtsQuality | None = None
+    _io_failed: bool = False
 
     def _fingerprint(self) -> str:
         """Include the libraries present at lookup or after successful preparation."""
@@ -92,25 +99,34 @@ class PresetCache:
         """Ignore stale, unreadable or incomplete records."""
         try:
             record = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(record, dict) and record.get("signature") == self._fingerprint():
+            if isinstance(record, dict):
+                if record.get("signature") != self._fingerprint():
+                    _LOGGER.info("ZeroTTS preset cache signature changed; recalibrating")
+                    return None
                 quality = ZeroTtsQuality(record.get("preset"))
                 if quality != ZeroTtsQuality.AUTO:
                     return quality
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, TypeError, RecursionError) as err:
+        except OSError as err:
+            self._io_failed = True
+            _LOGGER.warning("Disabling ZeroTTS preset cache for this startup: %s", err)
+        except (ValueError, TypeError, RecursionError) as err:
             _LOGGER.warning("Ignoring invalid ZeroTTS preset cache: %s", err)
         return None
 
     def save(self, quality: ZeroTtsQuality) -> None:
         """Replace the record atomically; a read-only cache must not prevent startup."""
-        record = json.dumps({"signature": self._fingerprint(), "preset": quality})
+        if self._io_failed:
+            return
         try:
+            record = json.dumps({"signature": self._fingerprint(), "preset": quality})
             with TemporaryDirectory(dir=self.path.parent) as tmp:
                 pending = Path(tmp) / self.path.name
                 pending.write_text(record, encoding="utf-8")
                 pending.replace(self.path)
         except OSError as err:
+            self._io_failed = True
             _LOGGER.warning("Cannot persist ZeroTTS preset: %s", err)
 
 
@@ -146,29 +162,46 @@ def _cpu_model() -> str:
     return "|".join(sorted(fields)) or platform.processor()
 
 
+def _library_digest(path: Path) -> str:
+    """Ignore packaging timestamps while detecting even same-size replacements."""
+    try:
+        if not S_ISREG(path.stat().st_mode):
+            return "missing"
+        with path.open("rb") as library:
+            return hashlib.file_digest(library, "sha256").hexdigest()
+    except FileNotFoundError:
+        return "missing"
+    except PermissionError:
+        return "unreadable"
+
+
 def _runtime_signature() -> str:
     """Track native overrides and the ordered fallback libraries available to GGML."""
-    from .zerotts_engine import _ZEROTTS_RUNTIME_DEPENDENCIES, get_zerotts_candidate_lib_paths
+    from .zerotts_engine import get_zerotts_candidate_lib_paths, zerotts_runtime_dependencies
+
+    digests: dict[Path, str] = {}
+
+    def digest(path: Path) -> str:
+        """Hash each resolved file once per snapshot, including symlink aliases."""
+        resolved = path.resolve()
+        if resolved not in digests:
+            digests[resolved] = _library_digest(resolved)
+        return digests[resolved]
 
     candidates = []
     for variant, path in get_zerotts_candidate_lib_paths():
-        try:
-            stat = path.stat()
-            directory = path.resolve().parent
-        except OSError:
+        value = digest(path)
+        if value == "missing":
             continue
-        candidates.append(f"{variant}:{path}:{stat.st_size}:{stat.st_mtime_ns}")
+        candidates.append(f"{variant}:{path}:{value}")
+        if value == "unreadable":
+            continue
         # The loader looks beside the target of libzerotts.so, not beside its symlink.
-        for name in _ZEROTTS_RUNTIME_DEPENDENCIES:
-            dependency = directory / name
-            try:
-                info = dependency.stat()
-            except OSError:
-                info = None
-            if info is None or not S_ISREG(info.st_mode):
-                candidates.append(f"{dependency}:missing")
-            else:
-                candidates.append(f"{dependency}:{info.st_size}:{info.st_mtime_ns}")
+        dependencies, missing = zerotts_runtime_dependencies(path.resolve().parent)
+        if missing:
+            candidates.append(f"incomplete:{','.join(missing)}")
+        for dependency in dependencies:
+            candidates.append(f"{dependency}:{digest(dependency)}")
     return "|".join(candidates)
 
 
@@ -184,7 +217,7 @@ def prepare_preset(
     ):
         return config, None
     prefix = (
-        f"v2:{_cpu_model()}:{resources.cpu_arch}:{resources.cpu_variant}:{resources.cpu_count}:"
+        f"v3:{_cpu_model()}:{resources.cpu_arch}:{resources.cpu_variant}:{resources.cpu_count}:"
         f"{resources.physical_cpu_count}:{threads}:{cpu_bandwidth_quota()}:{ZEROTTS_SOURCE_COMMIT}:"
         f"{ZEROTTS_MODEL.revision}:{ZEROTTS_Q4_MODEL.revision}"
     )
@@ -336,6 +369,48 @@ def download_for_calibration(
     return result
 
 
+class CooldownStatus(StrEnum):
+    """Distinguish unavailable counters from unreliable measurements."""
+
+    SETTLED = "settled"
+    BUSY = "busy"
+    UNAVAILABLE = "unavailable"
+    INTERRUPTED = "interrupted"
+
+
+def _cpu_ticks(affinity: set[int] | None = None) -> tuple[int, int] | None:
+    """Sample the allowed CPUs, excluding guest counters already counted by Linux."""
+    pending = {f"cpu{cpu}" for cpu in affinity} if affinity else {"cpu"}
+    total = idle = 0
+    try:
+        with Path("/proc/stat").open(encoding="ascii") as stats:
+            for line in stats:
+                if not line.startswith("cpu"):
+                    break
+                fields = line.split()
+                if fields[0] not in pending:
+                    continue
+                if len(fields) < 5:
+                    return None
+                ticks = [int(value) for value in fields[1:9]]
+                total += sum(ticks)
+                # Count I/O wait as pressure during image and model downloads.
+                idle += ticks[3]
+                pending.remove(fields[0])
+                if not pending:
+                    return total, idle
+    except OSError, ValueError:
+        return None
+    return None
+
+
+def _quiet_interval(previous: tuple[int, int], current: tuple[int, int]) -> bool:
+    """Reject invalid deltas and require load strictly below the threshold."""
+    total = current[0] - previous[0]
+    idle = current[1] - previous[1]
+    return total > 0 and 0 <= idle <= total and (total - idle) / total < _BACKGROUND_CPU_LIMIT
+
+
 @dataclass(frozen=True)
 class _Channel:
     """Exchange one small JSON line at a time, bounding even incomplete reads."""
@@ -344,6 +419,37 @@ class _Channel:
     stop: threading.Event | None = None
     int8: bool = False
     adjustable: bool = True
+
+    def pause(self, seconds: float) -> None:
+        """Let background work settle without delaying shutdown."""
+        if (self.stop or threading.Event()).wait(seconds):
+            raise CalibrationStoppedError
+
+    def wait_for_idle(self) -> CooldownStatus:
+        """Wait for consecutive quiet intervals without bridging gaps in CPU samples."""
+        affinity = _cpu_count_affinity_set()
+        previous = _cpu_ticks(affinity)
+        if previous is None:
+            _LOGGER.info("CPU counters unavailable; using minimum ZeroTTS cooldown")
+            self.pause(_QUIET_SECONDS)
+            return CooldownStatus.UNAVAILABLE
+        status = CooldownStatus.BUSY
+        quiet = 0
+        for elapsed in range(_COOLDOWN_TIMEOUT):
+            self.pause(1)
+            current = _cpu_ticks(affinity)
+            if current is None:
+                status = CooldownStatus.INTERRUPTED
+            if previous is not None and current is not None and _quiet_interval(previous, current):
+                quiet += 1
+                if quiet == _QUIET_SECONDS:
+                    _LOGGER.info("ZeroTTS benchmark: CPU settled after %d seconds", elapsed + 1)
+                    return CooldownStatus.SETTLED
+            else:
+                quiet = 0
+            previous = current
+        _LOGGER.warning("ZeroTTS cooldown ended after %d seconds: %s", _COOLDOWN_TIMEOUT, status)
+        return status
 
     def send(self, value: object) -> None:
         """Send a single result or command with a bounded write."""
@@ -495,7 +601,7 @@ def _session(
             process.close()
 
 
-def benchmark(
+def _measure_round(
     channel: _Channel, quality: ZeroTtsQuality, previous: ZeroTtsQuality | None
 ) -> ZeroTtsQuality:
     """Measure the current preset and suggest staying or moving one step."""
@@ -513,6 +619,24 @@ def benchmark(
         return _TIERS[index + 1]
     if index and rtf < 0.65 and first < 0.4 and previous != _TIERS[index - 1]:
         return _TIERS[index - 1]
+    return quality
+
+
+def benchmark(
+    channel: _Channel, quality: ZeroTtsQuality, previous: ZeroTtsQuality | None
+) -> ZeroTtsQuality:
+    """Require two slow rounds before reducing quality under transient load."""
+    suggested = _measure_round(channel, quality, previous)
+    if _TIERS.index(suggested) <= _TIERS.index(quality):
+        return suggested
+    _LOGGER.info("ZeroTTS preset %s exceeded target; confirming before downgrade", quality)
+    channel.pause(_CONFIRMATION_PAUSE)
+    if _measure_round(channel, quality, previous) == suggested:
+        return suggested
+    _LOGGER.info("ZeroTTS preset %s had mixed results; measuring a third round", quality)
+    channel.pause(_CONFIRMATION_PAUSE)
+    if _measure_round(channel, quality, previous) == suggested:
+        return suggested
     return quality
 
 
@@ -565,6 +689,20 @@ class Selection:
     fallback: Candidate | None = None
     persist: bool = False
 
+    def apply_cooldown_policy(
+        self, initial: ZeroTtsQuality, cooldown: CooldownStatus | None
+    ) -> Selection:
+        """Keep a downgrade temporary if CPU load never settled during sampling."""
+        if (
+            self.persist
+            and cooldown
+            in (CooldownStatus.BUSY, CooldownStatus.INTERRUPTED, CooldownStatus.UNAVAILABLE)
+            and _TIERS.index(self.selected.quality) > _TIERS.index(initial)
+        ):
+            _LOGGER.warning("Skipping ZeroTTS downgrade cache: cooldown %s", cooldown)
+            return Selection(self.selected, self.fallback, persist=False)
+        return self
+
 
 @dataclass
 class _Search:
@@ -587,12 +725,23 @@ class _Search:
             quality = ZeroTtsQuality.HIGH if expected_int8 else ZeroTtsQuality.ULTRA
             self.current = Candidate(with_preset(self.current.config, quality), self.current.paths)
 
+    def can_downgrade(self) -> bool:
+        """Fixed depth permits only a switch from the requested Q8 to Q4."""
+        quality = self.current.quality
+        return quality != ZeroTtsQuality.LOW and (
+            self.adjustable or (quality == ZeroTtsQuality.ULTRA and not self.substituted)
+        )
+
+    def measure(self, channel: _Channel) -> ZeroTtsQuality:
+        """Skip confirmation when a slow round cannot change the selection."""
+        measure = benchmark if self.can_downgrade() else _measure_round
+        return measure(channel, self.current.quality, self.prior)
+
     def measured(self, suggested: ZeroTtsQuality) -> Selection | ZeroTtsQuality:
         """Stop at the target, a runtime limit, or a reversal of direction."""
         quality = self.current.quality
-        if not self.adjustable and (self.substituted or suggested == ZeroTtsQuality.BALANCED):
-            if _TIERS.index(suggested) > _TIERS.index(quality):
-                _LOGGER.warning("Full-depth ZeroTTS exceeds target; cannot reduce depth")
+        if not self.can_downgrade() and _TIERS.index(suggested) > _TIERS.index(quality):
+            _LOGGER.warning("Full-depth ZeroTTS exceeds target; cannot reduce depth")
             return Selection(self.current, self.last_good, self.persist)
         if suggested == quality or (self.substituted and suggested == ZeroTtsQuality.ULTRA):
             return Selection(self.current, self.last_good, self.persist)
@@ -607,14 +756,11 @@ class _Search:
         _LOGGER.warning("ZeroTTS calibration failed at %s: %s", quality, err)
         if self.last_good and _TIERS.index(self.last_good.quality) > _TIERS.index(quality):
             return Selection(self.last_good)
-        if quality == ZeroTtsQuality.LOW or (
-            not self.adjustable and (self.substituted or quality == ZeroTtsQuality.HIGH)
-        ):
+        if not self.can_downgrade():
             if self.last_good is None:
                 raise RuntimeError("No ZeroTTS preset completed calibration") from err
             return Selection(self.last_good)
-        if not isinstance(err, TimeoutError):
-            self.persist = False
+        self.persist = False
         return _TIERS[_TIERS.index(quality) + 1]
 
     def switch_model(
@@ -657,7 +803,7 @@ def select_preset(
     download: Callable[[ServerConfig], ModelDownloadResult],
     stop: threading.Event | None = None,
 ) -> Selection:
-    """Follow measured performance in one direction and never repeat a measurement."""
+    """Follow measured performance in one direction without revisiting previous tiers."""
     current = start
     substituted = not start.matches()
     if substituted:
@@ -694,6 +840,8 @@ def _measure_presets(
 ) -> Selection:
     """Reuse one worker per model and release it before any replacement download."""
     channel = None
+    initial = search.current.quality
+    cooldown = None
     with ExitStack() as stack:
         while True:
             _check_stop(stop)
@@ -704,7 +852,9 @@ def _measure_presets(
                         _session(current.config, current.paths, threads, stop)
                     )
                     search.configure(channel)
-                suggested = benchmark(channel, search.current.quality, search.prior)
+                if cooldown is None:
+                    cooldown = channel.wait_for_idle()
+                suggested = search.measure(channel)
             except (OSError, EOFError, RuntimeError, ValueError) as err:
                 stack.close()
                 channel = None
@@ -712,7 +862,7 @@ def _measure_presets(
             else:
                 decision = search.measured(suggested)
             if isinstance(decision, Selection):
-                return decision
+                return decision.apply_cooldown_policy(initial, cooldown)
             config = search.at_depth(decision)
             if config.zerotts_model == search.current.config.zerotts_model:
                 search.prior = search.current.quality
