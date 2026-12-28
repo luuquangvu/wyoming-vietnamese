@@ -29,6 +29,92 @@ _AVX512_CPU_FLAGS: Final[frozenset[str]] = frozenset(
     {"avx512f", "avx512vl", "avx512bw", "avx512dq"} | _AVX2_CPU_FLAGS
 )
 _ARM_DOTPROD_CPU_FLAGS: Final[frozenset[str]] = frozenset({"asimddp"})
+_ARM_IMPLEMENTER_ARM: Final[int] = 0x41
+# ARM Ltd CPU part numbers (MIDR_EL1) that are known to run one thread per
+# core. SMT-capable cores (for example Cortex-A65 0xd06, Cortex-A65AE 0xd43,
+# and Neoverse E1 0xd4a) and unrecognized parts stay unknown when sysfs
+# topology is absent.
+_ARM_SINGLE_THREAD_CPU_PARTS: Final[frozenset[int]] = frozenset(
+    {
+        0x810,
+        0x920,
+        0x922,
+        0x926,
+        0x940,
+        0x946,
+        0x966,
+        0xA20,
+        0xC05,
+        0xC07,
+        0xC08,
+        0xC09,
+        0xC0D,
+        0xC0E,
+        0xC0F,
+        0xC14,
+        0xC15,
+        0xC17,
+        0xC18,
+        0xC20,
+        0xC21,
+        0xC23,
+        0xC24,
+        0xC27,
+        0xC60,
+        0xD00,
+        0xD01,
+        0xD02,
+        0xD03,
+        0xD04,
+        0xD05,
+        0xD07,
+        0xD08,
+        0xD09,
+        0xD0A,
+        0xD0B,
+        0xD0C,
+        0xD0D,
+        0xD0E,
+        0xD0F,
+        0xD13,
+        0xD14,
+        0xD15,
+        0xD16,
+        0xD20,
+        0xD21,
+        0xD22,
+        0xD23,
+        0xD24,
+        0xD40,
+        0xD41,
+        0xD42,
+        0xD44,
+        0xD46,
+        0xD47,
+        0xD48,
+        0xD49,
+        0xD4B,
+        0xD4C,
+        0xD4D,
+        0xD4E,
+        0xD4F,
+        0xD80,
+        0xD81,
+        0xD82,
+        0xD83,
+        0xD84,
+        0xD85,
+        0xD87,
+        0xD88,
+        0xD89,
+        0xD8A,
+        0xD8B,
+        0xD8C,
+        0xD8E,
+        0xD8F,
+        0xD90,
+    }
+)
 
 _DARWIN_FLAG_MAP: Final[dict[str, str]] = {
     "avx1.0": "avx",
@@ -488,8 +574,129 @@ def _parse_cpuinfo_processors(
     return processors
 
 
+def _is_arm_architecture(machine: str, cpuinfo: str) -> bool:
+    """Return whether the host or cpuinfo identifies an ARM/AArch64 CPU.
+
+    Some ARM SoCs (such as Amlogic S912) report per-core ``processor`` blocks
+    without x86-style ``physical id``/``core id`` fields in /proc/cpuinfo.
+    """
+    normalized_machine = machine.strip().lower()
+    if normalized_machine in {"aarch64", "arm64"} or normalized_machine.startswith("arm"):
+        return True
+    arm_markers = frozenset({"cpu implementer", "cpu architecture", "cpu part", "cpu variant"})
+    for line in cpuinfo.splitlines():
+        key, sep, _ = line.partition(":")
+        if sep and key.strip().lower() in arm_markers:
+            return True
+    return False
+
+
+def _parse_cpuinfo_int(value: str) -> int | None:
+    """Parse the leading cpuinfo integer value in decimal or hexadecimal."""
+    stripped = value.strip()
+    if not stripped:
+        return None
+    token = stripped.split()[0]
+    try:
+        return int(token, 0)
+    except ValueError:
+        with contextlib.suppress(ValueError):
+            return int(token, 16)
+        return None
+
+
+def _arm_cpuinfo_is_single_thread_per_core(content: str, cpu_ids: set[int]) -> bool:
+    """Return whether cpuinfo identifies every requested CPU as a non-SMT ARM core."""
+    if not cpu_ids:
+        return False
+
+    seen: set[int] = set()
+    fields: dict[str, str] = {}
+    for line in [*content.splitlines(), ""]:
+        if line.strip():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip().lower()] = value
+            continue
+
+        processor = _parse_cpuinfo_int(fields.get("processor", ""))
+        if processor is not None and processor in cpu_ids:
+            implementer = _parse_cpuinfo_int(fields.get("cpu implementer", ""))
+            part = _parse_cpuinfo_int(fields.get("cpu part", ""))
+            if implementer != _ARM_IMPLEMENTER_ARM or part not in _ARM_SINGLE_THREAD_CPU_PARTS:
+                return False
+            seen.add(processor)
+        fields.clear()
+
+    return seen == cpu_ids
+
+
+def _parse_cpulist(value: str) -> frozenset[int]:
+    """Parse a Linux cpulist string such as ``0-3,8`` into CPU IDs."""
+    cpus: set[int] = set()
+    for chunk in value.strip().split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "-" in chunk:
+            start_text, sep, end_text = chunk.partition("-")
+            if not sep:
+                continue
+            try:
+                start = int(start_text)
+                end = int(end_text)
+            except ValueError:
+                continue
+            if start <= end:
+                cpus.update(range(start, end + 1))
+        else:
+            with contextlib.suppress(ValueError):
+                cpus.add(int(chunk))
+    return frozenset(cpus)
+
+
+def _read_linux_core_siblings(cpu_id: int) -> frozenset[int] | None:
+    """Read a CPU's physical-core sibling set from sysfs topology attributes."""
+    topology_dir = Path("/sys/devices/system/cpu") / f"cpu{cpu_id}" / "topology"
+    for filename in ("core_cpus_list", "thread_siblings_list"):
+        try:
+            raw_list = (topology_dir / filename).read_text(encoding="ascii")
+        except OSError:
+            continue
+        if siblings := _parse_cpulist(raw_list):
+            return siblings
+    return None
+
+
+def _count_physical_cores_sysfs(cpu_ids: set[int], *, is_arm: bool) -> int | None:
+    """Count distinct physical cores from kernel-exported sysfs CPU topology.
+
+    ARM kernels can initialize every sibling mask to just the CPU itself when
+    firmware topology is missing. Treat that case as unknown and let cpuinfo
+    confirm single-threaded parts. Check full masks before affinity filtering.
+    """
+    if not cpu_ids:
+        return None
+    sibling_sets: set[frozenset[int]] = set()
+    for cpu_id in cpu_ids:
+        siblings = _read_linux_core_siblings(cpu_id)
+        if siblings is None or cpu_id not in siblings:
+            return None
+        sibling_sets.add(siblings)
+    if is_arm and all(len(group) == 1 for group in sibling_sets):
+        return None
+    return len(sibling_sets)
+
+
 def _count_physical_cores_linux(cpu_set: set[int] | None = None) -> int:
-    """Return the number of distinct physical cores on Linux by parsing /proc/cpuinfo.
+    """Return the number of distinct physical cores on Linux.
+
+    Prefers the kernel's architecture-neutral sysfs topology (with SMT sibling
+    collapsing), then x86-style /proc/cpuinfo topology fields. As a last resort
+    for ARM/AArch64, where /proc/cpuinfo normally omits core topology, distinct
+    processor IDs are counted as physical cores only when cpuinfo identifies
+    every CPU as a known one-thread-per-core ARM part; otherwise the result
+    stays unknown instead of assuming logical CPUs equal physical cores.
 
     Args:
         cpu_set: Optional set of allowed logical CPU IDs to filter and collapse SMT siblings.
@@ -505,8 +712,16 @@ def _count_physical_cores_linux(cpu_set: set[int] | None = None) -> int:
         raise ValueError("/proc/cpuinfo not found")
 
     content = cpuinfo.read_text(encoding="utf-8", errors="replace")
+    processors = _parse_cpuinfo_processors(content, cpu_set)
+    is_arm = _is_arm_architecture(platform.machine(), content)
+    if (sysfs_cores := _count_physical_cores_sysfs(processors, is_arm=is_arm)) is not None:
+        return sysfs_cores
+
     if cores := _parse_cpuinfo_cores(content, cpu_set):
         return len(cores)
+
+    if is_arm and _arm_cpuinfo_is_single_thread_per_core(content, processors):
+        return len(processors)
 
     raise ValueError("could not find any physical core in /proc/cpuinfo")
 

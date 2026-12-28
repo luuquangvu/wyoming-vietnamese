@@ -13,23 +13,41 @@ from types import MappingProxyType
 
 import psutil
 
-from .const import ZEROTTS_EDGE_VARIANTS, TtsEngine, ZeroTtsVariant
+from .const import ZEROTTS_EDGE_VARIANTS, SttEngine, TtsEngine, ZeroTtsVariant
 from .cpu import (
     available_cpu_count,
     available_physical_cpu_count,
     detect_cpu_variant,
     get_host_cpu_flags,
 )
+from .tts_model import normalize_zerotts_model
 
 _LOGGER = logging.getLogger(__name__)
 _GIB = 1024**3
 _MIB = 1024**2
-_ENGINE_MEMORY_ESTIMATES: Mapping[str, tuple[int, int]] = MappingProxyType(
+# Whole-service request-peak RSS measured locally with CPU_THREADS=4/8 and one
+# resident voice. Values are rounded up to the next 16 MiB to leave allocation
+# headroom while staying close to observed process usage. ZeroTTS Q8_0 adds
+# roughly 74-80 MiB over the Q4-Hybrid model on the same STT/TTS pair.
+_SERVICE_MEMORY_ESTIMATES: Mapping[tuple[str, str], int] = MappingProxyType(
     {
-        TtsEngine.NGHITTS: (300 * _MIB, 100 * _MIB),
-        TtsEngine.ZEROTTS: (700 * _MIB, 0),
+        (SttEngine.ZIPFORMER, TtsEngine.NGHITTS): 320 * _MIB,
+        (SttEngine.GIPFORMER, TtsEngine.NGHITTS): 368 * _MIB,
+        (SttEngine.ZIPFORMER, TtsEngine.ZEROTTS): 672 * _MIB,
+        (SttEngine.GIPFORMER, TtsEngine.ZEROTTS): 720 * _MIB,
     }
 )
+_NGHITTS_ADDITIONAL_VOICE_BYTES = 96 * _MIB
+_ZEROTTS_Q8_ADDITIONAL_BYTES = 80 * _MIB
+# Headroom policy grounded in earlyoom's default 10% available-memory threshold
+# (capped at 1 GiB per earlyoom's documented example) plus Kubernetes' 100 MiB
+# Linux hard-eviction floor. MemAvailable already accounts for current OS/page
+# cache usage and kernel watermarks, so this is extra headroom for host jitter,
+# allocator spikes, and fragmentation rather than a second full OS reservation.
+_SYSTEM_RESERVE_RATE_PERCENT = 10
+_SYSTEM_RESERVE_CAP_BYTES = _GIB
+_SYSTEM_RESERVE_EVICTION_BYTES = 100 * _MIB
+_SYSTEM_RESERVE_FLOOR_BYTES = 256 * _MIB
 
 
 class DeviceTier(StrEnum):
@@ -45,7 +63,6 @@ class DevicePolicy:
     """Memory thresholds and TTS resource limits for one tier."""
 
     memory_below_bytes: int | None
-    minimum_system_reserve_bytes: int
     max_tts_voices: int | None
     max_ram_cache_entries: int
     max_ram_cache_bytes: int
@@ -60,7 +77,6 @@ DEVICE_POLICIES: Mapping[DeviceTier, DevicePolicy] = MappingProxyType(
     {
         DeviceTier.WEAK: DevicePolicy(
             memory_below_bytes=2 * _GIB,
-            minimum_system_reserve_bytes=256 * _MIB,
             max_tts_voices=1,
             max_ram_cache_entries=64,
             max_ram_cache_bytes=16 * 1024 * 1024,
@@ -72,7 +88,6 @@ DEVICE_POLICIES: Mapping[DeviceTier, DevicePolicy] = MappingProxyType(
         ),
         DeviceTier.AVERAGE: DevicePolicy(
             memory_below_bytes=6 * _GIB,
-            minimum_system_reserve_bytes=512 * _MIB,
             max_tts_voices=2,
             max_ram_cache_entries=256,
             max_ram_cache_bytes=64 * 1024 * 1024,
@@ -84,7 +99,6 @@ DEVICE_POLICIES: Mapping[DeviceTier, DevicePolicy] = MappingProxyType(
         ),
         DeviceTier.STRONG: DevicePolicy(
             memory_below_bytes=None,
-            minimum_system_reserve_bytes=_GIB,
             max_tts_voices=None,
             max_ram_cache_entries=2_048,
             max_ram_cache_bytes=512 * 1024 * 1024,
@@ -298,33 +312,99 @@ _UNKNOWN_CPU_VARIANTS: frozenset[str] = frozenset({"", "unknown"})
 _WEAK_CPU_HIGH_THREAD_THRESHOLD = 4
 
 
+def _system_reserve_bytes(device_memory_bytes: int | None) -> int:
+    """Return extra available-RAM headroom for host jitter and eviction safety.
+
+    Uses 10% of device memory (earlyoom's default available-memory threshold)
+    capped at 1 GiB, adds the 100 MiB Linux hard-eviction baseline, and keeps a
+    256 MiB floor on very small devices.
+    """
+    if device_memory_bytes is None or device_memory_bytes <= 0:
+        return _SYSTEM_RESERVE_FLOOR_BYTES
+    memory_mib = device_memory_bytes // _MIB
+    percent_mib = (memory_mib * _SYSTEM_RESERVE_RATE_PERCENT + 50) // 100
+    percent_bytes = min(percent_mib * _MIB, _SYSTEM_RESERVE_CAP_BYTES)
+    return max(
+        _SYSTEM_RESERVE_FLOOR_BYTES,
+        percent_bytes + _SYSTEM_RESERVE_EVICTION_BYTES,
+    )
+
+
+class _MissingMemoryEstimateError(ValueError):
+    """An engine pair has no measured service memory estimate."""
+
+
+def _service_memory_components(
+    tts_engine: str,
+    voice_count: int,
+    device_memory_bytes: int | None,
+    ram_cache_bytes: int,
+    *,
+    stt_engine: str,
+    tts_model: str | None,
+) -> tuple[int, int, int, int]:
+    """Break down required memory into service peak, RAM cache, reserve, and voices."""
+    if voice_count < 1:
+        raise ValueError("voice_count must be at least one")
+    if ram_cache_bytes < 0:
+        raise ValueError("ram_cache_bytes must not be negative")
+    normalized_tts = tts_engine.strip().lower()
+    normalized_stt = stt_engine.strip().lower()
+    try:
+        service_bytes = _SERVICE_MEMORY_ESTIMATES[(normalized_stt, normalized_tts)]
+    except KeyError as err:
+        raise _MissingMemoryEstimateError(
+            f"Unsupported STT/TTS engine pair for memory estimate: "
+            f"stt_engine={stt_engine!r}, tts_engine={tts_engine!r}"
+        ) from err
+    policy = DEVICE_POLICIES[_classify(device_memory_bytes)]
+    resident_voice_count = voice_count
+    if normalized_tts == TtsEngine.NGHITTS:
+        # Weak/average tiers keep only 1/2 NghiTTS voices resident; stronger
+        # devices with no cap load every configured voice eagerly.
+        if policy.max_tts_voices is not None:
+            resident_voice_count = min(voice_count, policy.max_tts_voices)
+        service_bytes += (resident_voice_count - 1) * _NGHITTS_ADDITIONAL_VOICE_BYTES
+    elif tts_model is not None:
+        model = tts_model.strip().lower()
+        if model in {"auto", "default"}:
+            model = normalize_zerotts_model(model) or model
+        if "q8" in Path(model).name:
+            service_bytes += _ZEROTTS_Q8_ADDITIONAL_BYTES
+    return (
+        service_bytes,
+        ram_cache_bytes,
+        _system_reserve_bytes(device_memory_bytes),
+        resident_voice_count,
+    )
+
+
 def minimum_startup_memory_bytes(
     tts_engine: str,
     voice_count: int,
     device_memory_bytes: int | None,
     ram_cache_bytes: int,
+    *,
+    stt_engine: str = SttEngine.ZIPFORMER,
+    tts_model: str | None = None,
 ) -> int:
-    """Return the TTS engine, RAM-cache, and system-reserve estimate.
+    """Return whole-service peak RSS, RAM cache, and system-reserve estimate.
 
-    STT model memory is intentionally not included in this estimate.
+    The per-engine estimate covers the complete process (STT and TTS residents,
+    Python/ONNX/native runtime, and request-time peaks) for the selected startup
+    configuration. NghiTTS voices are capped by the device tier's resident-voice
+    policy, ZeroTTS Q8_0 models add their measured delta over Q4-Hybrid, and the
+    memory tier's system reserve is included for crash-risk prediction.
     """
-    if voice_count < 1:
-        raise ValueError("voice_count must be at least one")
-    if ram_cache_bytes < 0:
-        raise ValueError("ram_cache_bytes must not be negative")
-    try:
-        base_bytes, per_additional_voice_bytes = _ENGINE_MEMORY_ESTIMATES[tts_engine]
-    except KeyError as err:
-        raise ValueError(f"Unsupported TTS engine for memory estimate: {tts_engine}") from err
-    additional_voice_count = voice_count - 1 if tts_engine == TtsEngine.NGHITTS else 0
-    reserve_tier = _classify(device_memory_bytes)
-    reserve_bytes = DEVICE_POLICIES[reserve_tier].minimum_system_reserve_bytes
-    return (
-        base_bytes
-        + additional_voice_count * per_additional_voice_bytes
-        + ram_cache_bytes
-        + reserve_bytes
+    service_bytes, ram_cache_bytes, system_reserve_bytes, _ = _service_memory_components(
+        tts_engine,
+        voice_count,
+        device_memory_bytes,
+        ram_cache_bytes,
+        stt_engine=stt_engine,
+        tts_model=tts_model,
     )
+    return service_bytes + ram_cache_bytes + system_reserve_bytes
 
 
 def _format_mebibytes(value: int | None) -> str:
@@ -385,14 +465,27 @@ def warn_if_weak_device(
     ram_cache_bytes: int,
     *,
     stt_engine: str = "unknown",
+    tts_model: str | None = None,
 ) -> None:
     """Warn early when hardware, memory headroom, or engine fit risks trouble."""
-    required_bytes = minimum_startup_memory_bytes(
-        tts_engine,
-        voice_count,
-        resources.memory_capacity_bytes,
-        ram_cache_bytes,
+    estimate_stt_engine = (
+        SttEngine.ZIPFORMER if stt_engine.strip().lower() == "unknown" else stt_engine
     )
+    try:
+        service_bytes, ram_cache_bytes, system_reserve_bytes, resident_voice_count = (
+            _service_memory_components(
+                tts_engine,
+                voice_count,
+                resources.memory_capacity_bytes,
+                ram_cache_bytes,
+                stt_engine=estimate_stt_engine,
+                tts_model=tts_model,
+            )
+        )
+    except _MissingMemoryEstimateError as err:
+        _LOGGER.warning("Skipping startup resource estimate: %s", err)
+        return
+    required_bytes = service_bytes + ram_cache_bytes + system_reserve_bytes
     available_bytes = resources.memory_bytes
     if available_bytes is None:
         memory_unknown = True
@@ -498,8 +591,9 @@ def warn_if_weak_device(
     _LOGGER.warning(
         "%s (%s): memory_tier=%s cpu_count=%d physical_cpu_count=%s cpu_arch=%s "
         "cpu_variant=%s cpu_weak=%s cpu_threads=%d available_memory_mb=%s "
-        "memory_capacity_mb=%s stt_engine=%s tts_engine=%s voices=%d "
-        "estimated_tts_minimum_mb=%.0f ram_cache_max_mb=%.0f. %s %s",
+        "memory_capacity_mb=%s stt_engine=%s tts_engine=%s tts_model=%s voices=%d "
+        "estimated_service_mb=%.0f ram_cache_max_mb=%.0f system_reserve_mb=%.0f "
+        "required_available_mb=%.0f. %s %s",
         prefix,
         ", ".join(reasons),
         resources.tier,
@@ -513,9 +607,12 @@ def warn_if_weak_device(
         _format_mebibytes(resources.memory_capacity_bytes),
         stt_engine,
         tts_engine,
-        voice_count,
-        required_bytes / _MIB,
+        tts_model or "default",
+        resident_voice_count,
+        service_bytes / _MIB,
         ram_cache_bytes / _MIB,
+        system_reserve_bytes / _MIB,
+        required_bytes / _MIB,
         risk,
         guidance,
     )
