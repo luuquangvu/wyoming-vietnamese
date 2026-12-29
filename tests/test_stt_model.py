@@ -7,6 +7,7 @@ from wyoming_vietnamese.stt_model import (
     DEFAULT_STT_MODEL,
     GIPFORMER_MODEL,
     STT_MODELS,
+    TINYASR_MODEL,
     ZIPFORMER_MODEL,
     get_stt_model,
 )
@@ -81,3 +82,4 @@ def test_stt_models_catalogue_contains_expected_engines() -> None:
     assert set(STT_MODELS) == set(SttEngine)
     assert STT_MODELS[SttEngine.ZIPFORMER] is ZIPFORMER_MODEL
     assert STT_MODELS[SttEngine.GIPFORMER] is GIPFORMER_MODEL
+    assert STT_MODELS[SttEngine.TINYASR] is TINYASR_MODEL

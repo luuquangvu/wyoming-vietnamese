@@ -43,7 +43,7 @@ uv run --locked tools/validate.py
 
 Validation checks dependency alignment, Ruff, Ty, Pyright, Interrogate, Tally, Prettier, and the full pytest suite. It passes only when the output contains `VALIDATION_SUCCESS`; Ruff, Tally, and Prettier may modify files, so review the diff afterward.
 
-Run `uv run --locked tools/check_models.py --skip-tts-hashes` to check model pins and the TinyASR runtime. The `TinyASR runtime` line compares `tools/src/TINYASR_COMMIT` with `dkaraush/tinyasr` on GitHub. If it changes, review `include/tinyasr.h` and the model format, then update that file with the reviewed full commit SHA. `--update` leaves native code pins for manual review.
+Run `uv run --locked tools/check_models.py --skip-tts-hashes` to check model pins and the TinyASR runtime. If the `TinyASR runtime` line reports different `local` and `remote` commits, compare `include/tinyasr.h`, `src/ffi.rs`, and the model format between those commits in [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr). After reviewing the changes, write the full reviewed commit SHA to `tools/src/TINYASR_COMMIT`. `--update` leaves native code pins for manual review.
 
 Docker builds TinyASR with the Rust toolchain from the rolling `rust:slim-trixie` tag. Run `docker compose build --pull` to refresh base images before building. The TinyASR source commit stays pinned independently in `tools/src/TINYASR_COMMIT`.
 
