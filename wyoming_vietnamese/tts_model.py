@@ -231,7 +231,7 @@ class EncoderSpec:
 
 VOICE_ENCODER = EncoderSpec(
     repo="zeroweight-ai/ZeroTTS",
-    revision="d2a9e90d619029d014b3984e91f7c34dc75607d7",
+    revision="674a143179bd19f358328d205286a33c21c5723d",
     artifacts=(
         ZeroTtsArtifact(
             "onnx/voice_encoder.onnx",

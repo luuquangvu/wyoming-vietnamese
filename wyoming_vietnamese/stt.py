@@ -1,9 +1,10 @@
-"""Sherpa-ONNX speech-to-text service and Wyoming event handler."""
+"""Offline speech-to-text service and Wyoming event handler."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from concurrent.futures import Executor
 from pathlib import Path
 from time import perf_counter
@@ -17,6 +18,7 @@ from wyoming.error import Error as WyomingError
 from wyoming.event import Event
 from wyoming.info import AsrModel, AsrProgram, Attribution, Describe, Info
 
+from . import __version__
 from .const import (
     HUGGINGFACE_BASE_URL,
     PROGRAM_NAME,
@@ -24,6 +26,7 @@ from .const import (
     SHERPA_ONNX_REPO_URL,
     SUPPORTED_INPUT_CHANNELS,
     SUPPORTED_INPUT_WIDTHS,
+    TINYASR_REPO_URL,
     VIETNAMESE_LANGUAGE,
     InputSampleRate,
     RequestLimit,
@@ -34,9 +37,16 @@ from .const import (
 from .cpu import resolve_cpu_threads
 from .inference import run_inference
 from .protocol import ByteBudget, SafeAsyncEventHandler, is_vietnamese_language
-from .stt_model import DEFAULT_STT_MODEL, STT_MODELS
+from .stt_model import DEFAULT_STT_MODEL, STT_MODELS, TINYASR_MODEL, AnySttModel, TinyAsrSpec
+from .tinyasr import TinyAsrRecognizer
 
 _LOGGER = logging.getLogger(__name__)
+_SHERPA_ONNX_ATTRIBUTION = Attribution(name="k2-fsa", url=SHERPA_ONNX_REPO_URL)
+_TINYASR_ATTRIBUTION = Attribution(name="dkaraush", url=TINYASR_REPO_URL)
+_SENTENCE_PUNCTUATION = re.compile(r"[.,!?;:…]+(?=\s|$)")
+# Both pinned encoders need 9 frames for their three time convolutions (3-wide,
+# strides 1/2/1). Sherpa rounds to the nearest 10 ms frame: (samples + 80) // 160.
+_SHERPA_MIN_SAMPLES = 1360  # 85 ms at 16 kHz
 
 
 class _RecognitionResult(Protocol):
@@ -54,7 +64,7 @@ class _OfflineStream(Protocol):
         """Accept normalized waveform samples."""
 
 
-class STTRecognizer(Protocol):
+class _SherpaRecognizer(Protocol):
     """Subset of the Sherpa-ONNX recognizer API used by request handlers."""
 
     def create_stream(self) -> _OfflineStream:
@@ -63,6 +73,27 @@ class STTRecognizer(Protocol):
 
     def decode_stream(self, s: _OfflineStream) -> None:
         """Decode an accepted waveform."""
+
+
+type STTRecognizer = _SherpaRecognizer | TinyAsrRecognizer
+
+
+def transcribe_audio(recognizer: STTRecognizer, samples: np.ndarray) -> str:
+    """Decode normalized 16 kHz mono audio using the selected offline backend."""
+    if isinstance(recognizer, TinyAsrRecognizer):
+        # Drop automatic sentence punctuation for Assist; preserve numbers such as 26,5.
+        return _SENTENCE_PUNCTUATION.sub("", recognizer.transcribe(samples)).strip().lower()
+    if samples.size < _SHERPA_MIN_SAMPLES or not samples.any():
+        return ""
+    return _decode_sherpa(recognizer, samples)
+
+
+def _decode_sherpa(recognizer: _SherpaRecognizer, samples: np.ndarray) -> str:
+    """Run a Sherpa stream, including the deliberate silence probe during startup."""
+    stream = recognizer.create_stream()
+    stream.accept_waveform(SttAudio.TARGET_SAMPLE_RATE, samples)
+    recognizer.decode_stream(stream)
+    return stream.result.text.strip().lower()
 
 
 class SherpaSTTEventHandler(SafeAsyncEventHandler):
@@ -491,10 +522,7 @@ class SherpaSTTEventHandler(SafeAsyncEventHandler):
 
     def _recognize(self, audio_float: np.ndarray) -> str:
         """Execute one recognition stream and normalize its transcript."""
-        stream = self.recognizer.create_stream()
-        stream.accept_waveform(SttAudio.TARGET_SAMPLE_RATE, audio_float)
-        self.recognizer.decode_stream(stream)
-        return stream.result.text.strip().lower()
+        return transcribe_audio(self.recognizer, audio_float)
 
     @staticmethod
     def _validate_audio_format(rate: int, width: int, channels: int) -> None:
@@ -572,14 +600,15 @@ def get_stt_info(
 ) -> Info:
     """Build Wyoming discovery information for the STT service."""
     model_desc = _resolve_stt_description(model_name, description)
+    tiny = model_name in (TINYASR_MODEL.repo, "tinyasr")
     return Info(
         asr=[
             AsrProgram(
                 name=PROGRAM_NAME,
-                description="Sherpa-ONNX Offline Transducer STT",
-                attribution=Attribution(name="k2-fsa", url=SHERPA_ONNX_REPO_URL),
+                description="TinyASR Offline STT" if tiny else "Sherpa-ONNX Offline Transducer STT",
+                attribution=_TINYASR_ATTRIBUTION if tiny else _SHERPA_ONNX_ATTRIBUTION,
                 installed=True,
-                version="1.13",
+                version=__version__,
                 models=[
                     AsrModel(
                         name=model_name,
@@ -601,16 +630,15 @@ def get_stt_info(
 
 
 def warm_up_stt(recognizer: STTRecognizer) -> None:
-    """Exercise the recognizer once so the first live utterance avoids cold start."""
+    """Exercise the offline path; TinyASR's VAD skips speech decoding on silence."""
     warmup_started = perf_counter()
-    stream = recognizer.create_stream()
-    stream.accept_waveform(
-        SttAudio.TARGET_SAMPLE_RATE,
-        np.zeros(SttAudio.TARGET_SAMPLE_RATE // 10, dtype=np.float32),
-    )
-    recognizer.decode_stream(stream)
+    silence = np.zeros(SttAudio.TARGET_SAMPLE_RATE // 10, dtype=np.float32)
+    if isinstance(recognizer, TinyAsrRecognizer):
+        recognizer.transcribe(silence)
+    else:
+        _decode_sherpa(recognizer, silence)
     _LOGGER.info(
-        "Warmed up Sherpa-ONNX inference: duration_ms=%.3f",
+        "STT startup silence check: duration_ms=%.3f",
         (perf_counter() - warmup_started) * 1000,
     )
 
@@ -618,8 +646,12 @@ def warm_up_stt(recognizer: STTRecognizer) -> None:
 def initialize_stt(
     model_dir: Path,
     num_threads: int = 0,
+    *,
+    model: AnySttModel = DEFAULT_STT_MODEL,
 ) -> STTRecognizer:
-    """Initialize one shared Sherpa-ONNX recognizer from required local files."""
+    """Initialize one shared recognizer from the selected model's local files."""
+    if isinstance(model, TinyAsrSpec):
+        return TinyAsrRecognizer(model_dir, model, resolve_cpu_threads(num_threads))
     encoder = model_dir / "encoder.onnx"
     decoder = model_dir / "decoder.onnx"
     joiner = model_dir / "joiner.onnx"

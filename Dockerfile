@@ -1,4 +1,7 @@
-# Stage 1: Build virtual environment and application
+# Mount the target platform's Rust toolchain only while building native libraries.
+FROM rust:slim-trixie AS rust
+
+# Build virtual environment and application
 FROM ghcr.io/astral-sh/uv:python3.14-trixie-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
@@ -13,18 +16,21 @@ COPY tools/build_zerotts.py ./tools/build_zerotts.py
 COPY tools/src/ ./tools/src/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,from=rust,source=/usr/local/rustup/toolchains,target=/opt/rust \
     --mount=type=cache,target=/var/cache/apt,id=apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,id=aptlib,sharing=locked <<EOF
 set -eux
 apt-get update && apt-get install --yes --no-install-recommends build-essential cmake git
 uv sync --locked --no-install-project --no-default-groups
 mkdir -p /app/lib
+set -- /opt/rust/*/bin
+PATH="$1:$PATH" sh tools/src/build_tinyasr.sh /app/lib
 python3 /app/tools/build_zerotts.py /app/lib --all-variants
 EOF
 
 COPY wyoming_vietnamese/ ./wyoming_vietnamese/
 
-# Stage 2: Minimal runtime image
+# Minimal runtime image
 FROM python:3.14-slim-trixie AS runtime
 
 WORKDIR /app

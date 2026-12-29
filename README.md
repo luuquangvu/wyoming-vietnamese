@@ -13,9 +13,10 @@ Toàn bộ quá trình xử lý âm thanh và suy luận AI (inference) đều d
 
 - **Tất cả trong một (All-in-One: STT & TTS)**: Tích hợp đồng thời cả nhận diện giọng nói lẫn chuyển văn bản thành giọng đọc tiếng Việt trong duy nhất một container Docker, dùng chung một cổng mạng (`10300`), giúp tiết kiệm tài nguyên và tinh giản cấu hình trên Home Assistant.
 - **Bảo mật và Riêng tư tuyệt đối (100% Local & Privacy)**: Mọi dữ liệu thu âm, câu lệnh điều khiển và phản hồi nhà thông minh của gia đình bạn đều được xử lý nội bộ, không bao giờ bị chuyển ra ngoài Internet.
-- **Linh hoạt lựa chọn 2 engine STT chất lượng cao**:
+- **Linh hoạt lựa chọn 3 engine STT**:
   - **Engine Zipformer (`STT_ENGINE: zipformer` - Mặc định)**: Mô hình `hynt/Zipformer-30M-RNNT-6000h` (30M tham số). Siêu nhẹ, tốc độ nhận diện tức thì, độ trễ tối thiểu, tiêu thụ rất ít tài nguyên phần cứng, đặc biệt phù hợp cho Raspberry Pi 4, NAS hoặc các thiết bị cấu hình khiêm tốn.
   - **Engine Gipformer (`STT_ENGINE: gipformer`)**: Mô hình `g-group-ai-lab/gipformer1.5-68M-rnnt` (68M tham số). Đạt độ chính xác hàng đầu (SOTA), khả năng kháng ồn môi trường xuất sắc (tiếng TV, quạt gió, tạp âm sinh hoạt), nhận diện đàm thoại tự nhiên và chuẩn xác cả 3 phương ngữ Bắc - Trung - Nam, chạy rất mượt mà trên Raspberry Pi 5 và x86 Mini PC.
+  - **TinyASR (`STT_ENGINE: tinyasr`)**: Mô hình tiếng Việt INT4 chạy trên CPU với runtime Rust và Silero VAD. Dùng chung cấu hình với hai engine còn lại.
 - **Linh hoạt lựa chọn 2 engine TTS thế hệ mới**:
   - **Engine NghiTTS (`TTS_ENGINE: nghitts` - Mặc định)**: Xây dựng trên kiến trúc VITS (22.05 kHz) chạy qua runtime C++ `sherpa-onnx` tối ưu cao. Tốc độ phản hồi gần như tức thì, tiêu thụ rất ít tài nguyên phần cứng, rất lý tưởng cho Raspberry Pi 4/5, NAS hoặc các dòng Mini PC tiết kiệm điện.
   - **Engine ZeroTTS (`TTS_ENGINE: zerotts`)**: Mô hình AI ngôn ngữ giọng nói ZeroTTS kết hợp MOSS Audio Codec 48 kHz qua runtime C++ GGML, hỗ trợ xử lý luồng song song (pipelined streaming). Hỗ trợ 2 kiến trúc mô hình cân bằng hoàn hảo: **Q8_0** (chất âm tối đa trên máy mạnh) và **Q4-Hybrid** (kiến trúc Mixed Precision tối ưu: giữ Q8_0 ở Attention, Embedding và Output Head nhằm bảo toàn chất âm tự nhiên, chỉ lượng tử hóa Q4_0 ở các lớp FFN lớn để giảm áp lực bộ nhớ đệm CPU và tăng tốc gần gấp đôi, bảo toàn chất lượng âm thanh). Hoạt động rất mượt trên CPU x86 có **AVX-512**, **AVX2** (Intel N100, Core i thế hệ 4 trở lên, AMD Ryzen...) hoặc ARM có tập lệnh tăng tốc DotProd (như Raspberry Pi 5); với các dòng máy x86 không có AVX2 (như Celeron N5105, J4125) hoặc thiết bị ARM thiếu DotProd (như Pi 4), mặc định hệ thống tự động nhận diện và cấu hình tối ưu (`ZEROTTS_QUALITY: "auto"`) cùng phiên bản MOSS Codec INT8 để tối ưu tốc độ phát tiệm cận thời gian thực mà vẫn giữ trọn vẹn chất âm tự nhiên.
@@ -25,18 +26,13 @@ Toàn bộ quá trình xử lý âm thanh và suy luận AI (inference) đều d
 
 ---
 
-## So sánh nhanh 2 engine STT
+## So sánh nhanh 3 engine STT
 
-| Tiêu chí                          | Engine Zipformer (`zipformer` - Mặc định)           | Engine Gipformer (`gipformer`)                                                                             |
-| :-------------------------------- | :-------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
-| **Mô hình**                       | `hynt/Zipformer-30M-RNNT-6000h`                     | `g-group-ai-lab/gipformer1.5-68M-rnnt`                                                                     |
-| **Kiến trúc cốt lõi**             | Zipformer Transducer (INT8 ONNX) qua `sherpa-onnx`  | Zipformer Transducer (INT8 ONNX) qua `sherpa-onnx`                                                         |
-| **Số lượng tham số**              | 30 triệu (30M)                                      | 68 triệu (68M)                                                                                             |
-| **Tốc độ phản hồi (Latency)**     | Siêu nhanh (< 0.2 giây), độ trễ tối thiểu           | Rất nhanh (< 0.5 giây trên x86 / Pi 5), mượt mà                                                            |
-| **Kháng ồn & Môi trường thực tế** | Tốt trong không gian yên tĩnh, cự ly gần            | Xuất sắc, lọc tạp âm môi trường vượt trội (tiếng TV, quạt gió, tiếng trò chuyện xung quanh)                |
-| **Đặc trưng nhận diện**           | Rất nhẹ, chuẩn từ vựng câu lệnh gia đình thông dụng | Độ chính xác SOTA, nhận diện câu lệnh đàm thoại tự nhiên và chuẩn xác đa dạng phương ngữ Bắc - Trung - Nam |
-| **Mức tiêu thụ tài nguyên**       | Cực thấp (tải CPU tối thiểu)                        | Vừa phải (phù hợp CPU hiện đại)                                                                            |
-| **Yêu cầu phần cứng**             | Tối ưu cho Raspberry Pi 4, NAS, thiết bị ít RAM     | Khuyên dùng Raspberry Pi 5, Mini PC x86 (Intel N100, Core i, AMD Ryzen...), máy chủ gia đình               |
+| `STT_ENGINE`           | Mô hình                                | Runtime CPU      |               Dung lượng tải STT |
+| :--------------------- | :------------------------------------- | :--------------- | -------------------------------: |
+| `zipformer` (mặc định) | `hynt/Zipformer-30M-RNNT-6000h`        | Sherpa-ONNX INT8 |                         28,9 MiB |
+| `gipformer`            | `g-group-ai-lab/gipformer1.5-68M-rnnt` | Sherpa-ONNX INT8 |                         70,1 MiB |
+| `tinyasr`              | `TelegramMessenger/TinyASR` (vi)       | Rust INT4        | 36,9 MiB gồm VAD, trước giải nén |
 
 ---
 
@@ -86,7 +82,7 @@ docker compose -f docker-compose.online.yaml up -d --pull always
 
 ### 2. Theo dõi quá trình nạp mô hình
 
-Ở lần chạy đầu tiên, container sẽ tự động tải mô hình nhận diện giọng nói (STT Zipformer hoặc Gipformer tùy theo cấu hình `STT_ENGINE`) và các giọng đọc TTS được chọn (thời gian tải thường từ 1 đến 3 phút tùy theo tốc độ mạng):
+Ở lần chạy đầu tiên, container sẽ tự động tải mô hình nhận diện giọng nói theo `STT_ENGINE` và các giọng đọc TTS được chọn (thời gian tải thường từ 1 đến 3 phút tùy theo tốc độ mạng):
 
 ```bash
 docker logs -f wyoming-vietnamese
@@ -139,7 +135,7 @@ Sau khi container đã khởi động thành công và mở cổng `10300`, bạ
 
 ## Tùy chọn bộ nhận diện giọng nói (STT Engine)
 
-Container hỗ trợ 2 bộ nhận diện giọng nói tiếng Việt thông qua biến môi trường `STT_ENGINE`:
+Container hỗ trợ 3 bộ nhận diện giọng nói tiếng Việt thông qua biến môi trường `STT_ENGINE`:
 
 1. **`zipformer` (Mặc định)**: Sử dụng mô hình `hynt/Zipformer-30M-RNNT-6000h` (30 triệu tham số) qua runtime `sherpa-onnx`.
    - **Ưu điểm**: Cực kỳ nhẹ, tốc độ suy luận tức thì, tiêu tốn rất ít CPU và RAM.
@@ -147,6 +143,8 @@ Container hỗ trợ 2 bộ nhận diện giọng nói tiếng Việt thông qua
 2. **`gipformer`**: Sử dụng mô hình thế hệ mới `g-group-ai-lab/gipformer1.5-68M-rnnt` (68 triệu tham số) từ G-Group AI Lab qua runtime `sherpa-onnx`.
    - **Ưu điểm**: Đạt độ chính xác hàng đầu (SOTA), khả năng kháng ồn vượt trội trong môi trường thực tế (tiếng TV, quạt gió, tiếng nói chuyện xung quanh), bắt chuẩn xác từ ngữ đàm thoại tự nhiên và nhận diện rất tốt cả 3 phương ngữ Bắc - Trung - Nam.
    - **Phù hợp nhất**: Raspberry Pi 5, x86 Mini PC (Intel N100, Core i, AMD Ryzen...) hoặc máy chủ gia đình, khi bạn muốn trợ lý ảo Assist nhận diện thông minh và chuẩn xác nhất.
+3. **`tinyasr`**: Chỉ cần đặt `STT_ENGINE: "tinyasr"` và tạo lại container. Ảnh Docker đã bao gồm thư viện native. Lần đầu hãy để `OFFLINE: false` để tải mô hình tiếng Việt và Silero VAD. Khi có đủ tệp trong volume, bạn có thể bật `OFFLINE: true`.
+   - TinyASR dùng chung `CPU_THREADS`, nhận toàn bộ câu sau `AudioStop` và trả về một bản ghi chữ thường, bỏ dấu câu tự động ở cuối từ. Vẫn cần phía gửi báo kết thúc thu âm như hai engine còn lại.
 
 ---
 
@@ -267,14 +265,14 @@ environment:
 
 ### Các biến môi trường thường dùng trong Compose
 
-| Biến môi trường |           Mặc định            | Mô tả chi tiết                                                                                                                                               |
-| :-------------- | :---------------------------: | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `WYOMING_PORT`  |            `10300`            | Cổng TCP dịch vụ lắng nghe cho giao thức Wyoming.                                                                                                            |
-| `STT_ENGINE`    |          `zipformer`          | Bộ nhận diện giọng nói STT: `zipformer` (30M, siêu nhẹ, phản hồi tức thì) hoặc `gipformer` (Gipformer 1.5 68M SOTA, kháng ồn và nhận diện 3 miền vượt trội). |
-| `TTS_ENGINE`    |           `nghitts`           | Bộ tạo giọng đọc: `nghitts` (nhẹ, nhanh qua sherpa-onnx) hoặc `zerotts` (AI Neural 48 kHz qua GGML C-FFI).                                                   |
-| `TTS_VOICE`     | _(giọng mặc định của engine)_ | Danh sách mã giọng kích hoạt, phân cách bằng dấu phẩy hoặc khoảng trắng (giọng đầu tiên là mặc định).                                                        |
-| `LOG_LEVEL`     |            `info`             | Mức độ chi tiết của nhật ký hệ thống (`debug`, `info`, `warning`, `error`).                                                                                  |
-| `TZ`            |      _(Chưa thiết lập)_       | Múi giờ hệ thống để log hiển thị đúng giờ địa phương (ví dụ: `Asia/Ho_Chi_Minh`; chỉ có hiệu lực khi được truyền vào container).                             |
+| Biến môi trường |           Mặc định            | Mô tả chi tiết                                                                                                                   |
+| :-------------- | :---------------------------: | :------------------------------------------------------------------------------------------------------------------------------- |
+| `WYOMING_PORT`  |            `10300`            | Cổng TCP dịch vụ lắng nghe cho giao thức Wyoming.                                                                                |
+| `STT_ENGINE`    |          `zipformer`          | Bộ nhận diện giọng nói STT: `zipformer`, `gipformer` hoặc `tinyasr`.                                                             |
+| `TTS_ENGINE`    |           `nghitts`           | Bộ tạo giọng đọc: `nghitts` (nhẹ, nhanh qua sherpa-onnx) hoặc `zerotts` (AI Neural 48 kHz qua GGML C-FFI).                       |
+| `TTS_VOICE`     | _(giọng mặc định của engine)_ | Danh sách mã giọng kích hoạt, phân cách bằng dấu phẩy hoặc khoảng trắng (giọng đầu tiên là mặc định).                            |
+| `LOG_LEVEL`     |            `info`             | Mức độ chi tiết của nhật ký hệ thống (`debug`, `info`, `warning`, `error`).                                                      |
+| `TZ`            |      _(Chưa thiết lập)_       | Múi giờ hệ thống để log hiển thị đúng giờ địa phương (ví dụ: `Asia/Ho_Chi_Minh`; chỉ có hiệu lực khi được truyền vào container). |
 
 ### Tinh chỉnh nâng cao (Dành cho người dùng chuyên sâu)
 
@@ -420,6 +418,7 @@ Dự án được xây dựng và hoàn thiện dựa trên các công trình m�
 - [zeroweight-ai/ZeroTTS](https://github.com/zeroweight-ai/ZeroTTS): Cung cấp mô hình ngôn ngữ giọng nói ZeroTTS và runtime C++ GGML cho engine `zerotts`.
 - [hynt](https://huggingface.co/hynt): Cung cấp mô hình nhận diện giọng nói tiếng Việt `Zipformer-30M-RNNT-6000h` (STT).
 - [g-group-ai-lab](https://huggingface.co/g-group-ai-lab): Cung cấp mô hình nhận diện giọng nói tiếng Việt `gipformer1.5-68M-rnnt` (STT).
+- [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr): Runtime và [mô hình TinyASR tiếng Việt](https://huggingface.co/TelegramMessenger/TinyASR) (Apache 2.0), sử dụng [Silero VAD](https://github.com/snakers4/silero-vad) (MIT).
 - [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx): Thư viện suy luận offline tối ưu cao cho cả STT và TTS.
 - [Wyoming Protocol](https://github.com/OHF-Voice/wyoming): Chuẩn giao thức mở cho trợ lý giọng nói trong hệ sinh thái Home Assistant.
 

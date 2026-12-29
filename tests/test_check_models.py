@@ -18,7 +18,7 @@ import pytest
 
 from tools import check_models
 from wyoming_vietnamese.const import ZEROTTS_REPO_ID, ZeroTtsFile
-from wyoming_vietnamese.stt_model import GIPFORMER_MODEL, ZIPFORMER_MODEL
+from wyoming_vietnamese.stt_model import GIPFORMER_MODEL, TINYASR_MODEL, ZIPFORMER_MODEL
 from wyoming_vietnamese.tts_model import (
     CODEC_ENCODER,
     NGHITTS_VOICES,
@@ -75,6 +75,9 @@ class _ShortReadResponse:
 def _fake_urlopen(request: Request, **_kwargs: object) -> AbstractContextManager[BytesIO]:
     """Serve deterministic catalogue, tree, and artifact responses."""
     url = request.full_url
+    if url == check_models._TINYASR_REF_URL:
+        sha = check_models._TINYASR_COMMIT.read_text(encoding="utf-8").strip()
+        return _response({"object": {"type": "commit", "sha": sha}})
     if url.endswith("/api/models"):
         return _response({"models": [voice.name for voice in NGHITTS_VOICES] + ["test-voice"]})
     if f"/api/models/{ZEROTTS_REPO_ID}/tree/" in url:
@@ -93,7 +96,7 @@ def _fake_urlopen(request: Request, **_kwargs: object) -> AbstractContextManager
         return _response(model_files + voice_files)
     if url.endswith(f"/api/models/{ZEROTTS_REPO_ID}"):
         return _response({"sha": ZEROTTS_MODEL.revision})
-    for stt_spec in (ZIPFORMER_MODEL, GIPFORMER_MODEL, VOICE_ENCODER, CODEC_ENCODER):
+    for stt_spec in (ZIPFORMER_MODEL, GIPFORMER_MODEL, TINYASR_MODEL, VOICE_ENCODER, CODEC_ENCODER):
         if f"/api/models/{stt_spec.repo}/tree/" in url or (
             "/tree/" in url and stt_spec.repo in url
         ):
@@ -470,11 +473,15 @@ def test_report_to_dict_includes_zerotts_metadata(monkeypatch: pytest.MonkeyPatc
     assert "models" in stt_data
     models_list = stt_data["models"]
     assert isinstance(models_list, list)
-    assert len(models_list) == 2
+    assert len(models_list) == 3
 
     for entry, (expected_engine, expected_spec) in zip(
         models_list,
-        [("zipformer", ZIPFORMER_MODEL), ("gipformer", GIPFORMER_MODEL)],
+        [
+            ("zipformer", ZIPFORMER_MODEL),
+            ("gipformer", GIPFORMER_MODEL),
+            ("tinyasr", TINYASR_MODEL),
+        ],
         strict=True,
     ):
         assert entry["engine"] == expected_engine
@@ -489,6 +496,44 @@ def test_report_to_dict_includes_zerotts_metadata(monkeypatch: pytest.MonkeyPatc
             assert art_dict["remote_sha256"] == art_spec.sha256
             assert art_dict["remote_present"] is True
             assert art_dict["status"] == "MATCH"
+
+
+def test_tinyasr_runtime_review(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Flag a runtime-only change in both output modes without auto-updating it."""
+    remote = "b" * 40
+    monkeypatch.setattr(
+        check_models, "_request_json", lambda *_: {"object": {"type": "commit", "sha": remote}}
+    )
+    runtime = check_models._compare_tinyasr_runtime(1)
+    report = replace(_make_test_report(), tinyasr_runtime=runtime)
+    monkeypatch.setattr(check_models, "compare_models", lambda *_a, **_kw: report)
+    assert check_models.main([]) == 1
+    assert "TinyASR runtime CHANGED" in capsys.readouterr().out
+    assert check_models.main(["--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["tinyasr_runtime"]["remote_revision"] == remote
+    assert check_models.main(["--update"]) == 0
+    assert "tools/src/TINYASR_COMMIT" in capsys.readouterr().out
+    assert check_models._TINYASR_COMMIT.read_text().strip() == runtime.local_revision
+    monkeypatch.setattr(check_models, "_request_json", lambda *_: {"object": {}})
+    with pytest.raises(check_models.ModelCheckError, match="GitHub branch"):
+        check_models._compare_tinyasr_runtime(1)
+
+
+def test_update_rejects_partial_tinyasr_pin() -> None:
+    """An upstream gzip digest alone cannot verify the decompressed native model."""
+    item = TINYASR_MODEL.artifacts[0]
+    changed = check_models.ArtifactComparison(item.remote_name, item.sha256, "a" * 64, True)
+    model = check_models.SttModelComparison(
+        engine="tinyasr",
+        repo=TINYASR_MODEL.repo,
+        local_revision=TINYASR_MODEL.revision,
+        remote_revision="b" * 40,
+        artifacts=(changed,),
+    )
+    with pytest.raises(check_models.ModelCheckError, match="unpacked SHA-256"):
+        check_models._update_stt_artifacts_in_content("", (model,), [])
 
 
 def test_print_zerotts_report_formats_sections(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1602,13 +1647,13 @@ def test_apply_transactional_writes_rolls_back_failing_file_if_modified(
 
 def test_replace_exact_match_raises_on_ambiguous_matches() -> None:
     """Test _replace_exact_match raises ModelCheckError when multiple matches exist."""
-    content = 'foo="old"\nfoo="old"\n'
+    content = 'repo="foo", revision="old"\n' * 2
     with pytest.raises(
         check_models.ModelCheckError, match="Ambiguous matches found while updating test pin"
     ):
         check_models._replace_exact_match(
-            r'foo="old"',
-            'foo="new"',
+            check_models._HF_REVISION_PIN.finditer(content),
+            "new",
             content,
             "test pin",
         )
