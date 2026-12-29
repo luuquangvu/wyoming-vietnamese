@@ -43,6 +43,21 @@ uv run --locked tools/validate.py
 
 Validation checks dependency alignment, Ruff, Ty, Pyright, Interrogate, Tally, Prettier, and the full pytest suite. It passes only when the output contains `VALIDATION_SUCCESS`; Ruff, Tally, and Prettier may modify files, so review the diff afterward.
 
+Run `uv run --locked tools/check_models.py --skip-tts-hashes` to check model pins and the TinyASR runtime. The `TinyASR runtime` line compares `tools/src/TINYASR_COMMIT` with `dkaraush/tinyasr` on GitHub. If it changes, review `include/tinyasr.h` and the model format, then update that file with the reviewed full commit SHA. `--update` leaves native code pins for manual review.
+
+Docker builds TinyASR with the Rust toolchain from the rolling `rust:slim-trixie` tag. Run `docker compose build --pull` to refresh base images before building. The TinyASR source commit stays pinned independently in `tools/src/TINYASR_COMMIT`.
+
+To test TinyASR locally on Linux amd64 or arm64, use Git, the latest stable Rust toolchain and a `DOWNLOAD_DIR` prepared by the service with `tinyasr` and the default NghiTTS voice. The test runs offline after the library build:
+
+```bash
+sh tools/src/build_tinyasr.sh scratch/lib
+LD_LIBRARY_PATH="$PWD/scratch/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+DOWNLOAD_DIR="$PWD/scratch/models" WYOMING_VIETNAMESE_RUN_TINYASR_INTEGRATION=1 \
+uv run --locked pytest tests/test_tinyasr.py -n0 --no-cov
+```
+
+`tools/check_models.py --update` stops before writing any pins if a TinyASR gzip digest changes. For each changed artifact in `wyoming_vietnamese/stt_model.py`, verify the new revision against the pinned runtime and update both digests together (`sha256sum file.gz` and `gzip -dc file.gz | sha256sum`). Run the native test with the refreshed files before merging.
+
 Real ZeroTTS integration tests are opt-in because they load the actual GGUF model, voice pack, ONNX codec, and native library:
 
 ```bash

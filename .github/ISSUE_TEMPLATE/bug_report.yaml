@@ -65,6 +65,7 @@ body:
       options:
         - zipformer
         - gipformer
+        - tinyasr
         - Other / Unknown
     validations:
       required: true

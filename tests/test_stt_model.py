@@ -78,6 +78,6 @@ def test_get_stt_model_rejects_unknown_engine() -> None:
 
 def test_stt_models_catalogue_contains_expected_engines() -> None:
     """Test STT_MODELS maps all supported engine enums to model specs."""
-    assert set(STT_MODELS) == {SttEngine.ZIPFORMER, SttEngine.GIPFORMER}
+    assert set(STT_MODELS) == set(SttEngine)
     assert STT_MODELS[SttEngine.ZIPFORMER] is ZIPFORMER_MODEL
     assert STT_MODELS[SttEngine.GIPFORMER] is GIPFORMER_MODEL

@@ -19,6 +19,7 @@ from wyoming.event import Event
 from wyoming.info import Describe
 
 from tests.helpers import make_reader, stream_writer, written_events
+from wyoming_vietnamese import __version__
 from wyoming_vietnamese.const import PROGRAM_NAME, VIETNAMESE_LANGUAGE, RequestLimit
 from wyoming_vietnamese.protocol import ByteBudget
 from wyoming_vietnamese.stt import (
@@ -326,15 +327,39 @@ async def test_stt_transcribes_normalized_audio() -> None:
     recognizer = FakeRecognizer()
     handler, writer = make_handler(recognizer)
     await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
-    pcm = np.array([-32768, 0, 32767], dtype="<i2").tobytes()
+    pcm = np.array([-32768, 0, 32767], dtype="<i2").tobytes() * 500
     await handler.handle_event(AudioChunk(rate=16000, width=2, channels=1, audio=pcm).event())
     assert await handler.handle_event(AudioStop().event()) is False
     assert recognizer.decoded is True
     assert recognizer.stream.rate == 16000
-    assert np.allclose(recognizer.stream.samples, [-1.0, 0.0, 32767 / 32768])
+    assert np.allclose(recognizer.stream.samples, np.tile([-1.0, 0.0, 32767 / 32768], 500))
     transcript = written_events(writer)[0]
     assert transcript.data == {"text": "xin chào", "language": VIETNAMESE_LANGUAGE}
     assert handler.audio_bytes == bytearray()
+
+
+@pytest.mark.parametrize(
+    ("count", "sample", "decode"),
+    [(1, 32767, False), (1359, -1, False), (1360, 1, True), (1360, 0, False), (80000, 0, False)],
+)
+async def test_sherpa_short_audio_and_digital_silence(
+    count: int, sample: int, decode: bool
+) -> None:
+    """Skip invalid frame counts and exact silence while preserving quiet audio."""
+    recognizer = FakeRecognizer()
+    handler, writer = make_handler(recognizer)
+    pcm = np.zeros(count, dtype="<i2")
+    pcm[-1] = sample
+    await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
+    await handler.handle_event(
+        AudioChunk(rate=16000, width=2, channels=1, audio=pcm.tobytes()).event()
+    )
+    assert await handler.handle_event(AudioStop().event()) is False
+    assert recognizer.decoded is decode
+    (event,) = written_events(writer)
+    assert event.type == "transcript"
+    assert event.data["text"] == ("xin chào" if decode else "")
+    assert not handler.audio_bytes
 
 
 async def test_stt_logs_aggregate_timings_without_chunk_noise(
@@ -402,7 +427,9 @@ async def test_stt_contains_inference_failure() -> None:
     """Test stt contains inference failure."""
     handler, writer = make_handler(FakeRecognizer(fail=True))
     await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
-    await handler.handle_event(AudioChunk(rate=16000, width=2, channels=1, audio=b"\0\0").event())
+    await handler.handle_event(
+        AudioChunk(rate=16000, width=2, channels=1, audio=b"\x01\0" * 1600).event()
+    )
     assert await handler.handle_event(AudioStop().event()) is False
     assert written_events(writer)[0].data["code"] == "inference-failed"
 
@@ -507,6 +534,14 @@ async def test_stt_disconnect_releases_buffer() -> None:
     await handler.disconnect()
     assert handler.audio_bytes == bytearray()
     assert handler.converter is None
+
+
+@pytest.mark.parametrize("engine", ["tinyasr", "zipformer", "gipformer"])
+def test_stt_program_version(engine: str) -> None:
+    """Advertise the service version separately from the model revision."""
+    program = get_stt_info(engine, "revision").asr[0]
+    assert program.version == __version__
+    assert program.models[0].version == "revision"
 
 
 def test_stt_info_uses_configured_model() -> None:

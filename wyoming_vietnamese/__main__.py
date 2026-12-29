@@ -47,7 +47,7 @@ from .inference import create_inference_executor
 from .protocol import ByteBudget, ConnectionLimiter
 from .resources import DeviceResources, detect_device_resources, warn_if_weak_device
 from .stt import SherpaSTTEventHandler, STTRecognizer, get_stt_info, initialize_stt, warm_up_stt
-from .stt_model import SttModelSpec, get_stt_model
+from .stt_model import AnySttModel, get_stt_model
 from .tts import (
     TTSEngine,
     TTSEventHandler,
@@ -152,7 +152,7 @@ async def _run_cleanup_bounded(label: str, cleanup: Callable[[], None], timeout:
 def _log_startup_configuration(
     server_config: ServerConfig,
     cpu_threads: int,
-    stt_model: SttModelSpec | None = None,
+    stt_model: AnySttModel | None = None,
 ) -> None:
     """Log configured server parameters, directory targets, and model sources."""
     model = stt_model or get_stt_model(server_config.stt_engine)
@@ -584,7 +584,7 @@ def _create_server_handler_factory(
 
     Args:
         server_config: Active server configuration instance.
-        stt_recognizer: Shared initialized Sherpa STT recognizer.
+        stt_recognizer: Shared initialized STT recognizer.
         stt_info_event: Wyoming info event describing the STT service.
         stt_lock: Synchronization lock protecting concurrent STT inference.
         stt_model_repo: HuggingFace model repository name for STT.
@@ -956,6 +956,7 @@ async def run_server(
     stt_recognizer = initialize_stt(
         paths[STT_DIR],
         cpu_threads,
+        model=stt_model,
     )
     await asyncio.to_thread(warm_up_stt, stt_recognizer)
     stt_info = get_stt_info(stt_model.repo, stt_model.revision, description=stt_model.description)

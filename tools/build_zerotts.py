@@ -63,10 +63,10 @@ _GXX_LINK_TIMEOUT_SECONDS: Final[float] = 180.0
 _PROCESS_TERMINATION_TIMEOUT_SECONDS: Final[float] = 5.0
 _MAX_CMAKE_TEARDOWN_SECONDS: Final[float] = 10.0
 _ZEROTTS_CPP_FILENAME: Final = "zerotts.cpp"
-_ZEROTTS_BASE_COMMIT_FILENAME: Final = "ZEROTTS_BASE_COMMIT"
+_ZEROTTS_COMMIT_FILENAME: Final = "ZEROTTS_COMMIT"
 LOCAL_ZEROTTS_SOURCE: Final[Path] = Path(__file__).resolve().parent / "src" / _ZEROTTS_CPP_FILENAME
-LOCAL_ZEROTTS_BASE_COMMIT: Final[Path] = (
-    Path(__file__).resolve().parent / "src" / _ZEROTTS_BASE_COMMIT_FILENAME
+LOCAL_ZEROTTS_COMMIT: Final[Path] = (
+    Path(__file__).resolve().parent / "src" / _ZEROTTS_COMMIT_FILENAME
 )
 
 
@@ -93,9 +93,9 @@ def _validate_local_source(commit: str) -> None:
             f"Local ZeroTTS C++ source not found at {LOCAL_ZEROTTS_SOURCE}; "
             "upstream source lacks codebook-limit support"
         )
-    if not LOCAL_ZEROTTS_BASE_COMMIT.is_file():
-        raise FileNotFoundError(f"Missing {LOCAL_ZEROTTS_BASE_COMMIT}")
-    base_commit = LOCAL_ZEROTTS_BASE_COMMIT.read_text(encoding="utf-8").strip()
+    if not LOCAL_ZEROTTS_COMMIT.is_file():
+        raise FileNotFoundError(f"Missing {LOCAL_ZEROTTS_COMMIT}")
+    base_commit = LOCAL_ZEROTTS_COMMIT.read_text(encoding="utf-8").strip()
     if base_commit != commit:
         raise RuntimeError(
             f"Local ZeroTTS C++ source forked from {base_commit} "

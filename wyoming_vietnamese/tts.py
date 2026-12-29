@@ -1012,15 +1012,15 @@ def _quote_starts_word(text: str, index: int) -> bool:
     return before.isspace() or before in _QUOTE_OPENER_PRECEDERS
 
 
-def _delimiter_pattern(boundary_chars: frozenset[str]) -> re.Pattern[str]:
+def _delimiter_pattern(boundary_chars: frozenset[str]) -> str:
     """Match a run of boundary characters and the whitespace that follows it."""
     char_class = re.escape("".join(sorted(boundary_chars)))
-    return re.compile(f"([{char_class}]+)(\\s*)")
+    return rf"([{char_class}]+)(\s*)"
 
 
-_PARAGRAPH_DELIM_RE = _delimiter_pattern(_LINE_BREAK_CHARS)
-_SENTENCE_DELIM_RE = _delimiter_pattern(_SENTENCE_END_CHARS)
-_CLAUSE_DELIM_RE = _delimiter_pattern(_CLAUSE_END_CHARS)
+_PARAGRAPH_DELIM_RE = re.compile(_delimiter_pattern(_LINE_BREAK_CHARS))
+_SENTENCE_DELIM_RE = re.compile(_delimiter_pattern(_SENTENCE_END_CHARS))
+_CLAUSE_DELIM_RE = re.compile(_delimiter_pattern(_CLAUSE_END_CHARS))
 _LEADING_LINE_BREAK_RE = re.compile(r"\s*\n")
 
 

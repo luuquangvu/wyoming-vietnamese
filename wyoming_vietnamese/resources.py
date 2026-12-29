@@ -35,6 +35,9 @@ _SERVICE_MEMORY_ESTIMATES: Mapping[tuple[str, str], int] = MappingProxyType(
         (SttEngine.GIPFORMER, TtsEngine.NGHITTS): 368 * _MIB,
         (SttEngine.ZIPFORMER, TtsEngine.ZEROTTS): 672 * _MIB,
         (SttEngine.GIPFORMER, TtsEngine.ZEROTTS): 720 * _MIB,
+        # Budget conservatively at the larger existing tier until both pairs are profiled.
+        (SttEngine.TINYASR, TtsEngine.NGHITTS): 368 * _MIB,
+        (SttEngine.TINYASR, TtsEngine.ZEROTTS): 720 * _MIB,
     }
 )
 _NGHITTS_ADDITIONAL_VOICE_BYTES = 96 * _MIB

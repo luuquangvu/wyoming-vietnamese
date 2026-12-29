@@ -141,7 +141,7 @@ def test_build_zerotts_ggml_lib_missing_local_source_raises(tmp_path: Path) -> N
 
 
 def test_build_zerotts_ggml_lib_missing_base_commit_raises(tmp_path: Path) -> None:
-    """Test build fails when local ZEROTTS_BASE_COMMIT is missing."""
+    """Test build fails when local ZEROTTS_COMMIT is missing."""
     target_dir = tmp_path / "lib"
     fake_cpp = tmp_path / "zerotts.cpp"
     fake_cpp.write_bytes(b"// fake")
@@ -155,7 +155,7 @@ def test_build_zerotts_ggml_lib_missing_base_commit_raises(tmp_path: Path) -> No
         patch("tools.build_zerotts.subprocess.run", return_value=Mock(returncode=0)) as mock_run,
         patch("tools.build_zerotts.subprocess.Popen", return_value=mock_cmake_proc),
         patch("tools.build_zerotts.LOCAL_ZEROTTS_SOURCE", fake_cpp),
-        patch("tools.build_zerotts.LOCAL_ZEROTTS_BASE_COMMIT", tmp_path / "missing_commit"),
+        patch("tools.build_zerotts.LOCAL_ZEROTTS_COMMIT", tmp_path / "missing_commit"),
         pytest.raises(FileNotFoundError, match="Missing"),
     ):
         _build_zerotts_ggml_lib(target_dir)
@@ -171,7 +171,7 @@ def test_build_zerotts_ggml_lib_mismatched_base_commit_raises(tmp_path: Path) ->
     target_dir = tmp_path / "lib"
     fake_cpp = tmp_path / "zerotts.cpp"
     fake_cpp.write_bytes(b"// fake")
-    fake_base = tmp_path / "ZEROTTS_BASE_COMMIT"
+    fake_base = tmp_path / "ZEROTTS_COMMIT"
     fake_base.write_text("0000000000000000000000000000000000000000\n", encoding="utf-8")
 
     mock_cmake_proc = Mock()
@@ -183,7 +183,7 @@ def test_build_zerotts_ggml_lib_mismatched_base_commit_raises(tmp_path: Path) ->
         patch("tools.build_zerotts.subprocess.run", return_value=Mock(returncode=0)) as mock_run,
         patch("tools.build_zerotts.subprocess.Popen", return_value=mock_cmake_proc),
         patch("tools.build_zerotts.LOCAL_ZEROTTS_SOURCE", fake_cpp),
-        patch("tools.build_zerotts.LOCAL_ZEROTTS_BASE_COMMIT", fake_base),
+        patch("tools.build_zerotts.LOCAL_ZEROTTS_COMMIT", fake_base),
         pytest.raises(RuntimeError, match="does not match requested commit"),
     ):
         _build_zerotts_ggml_lib(target_dir)
@@ -4183,13 +4183,13 @@ def test_build_all_zerotts_variants_mismatched_base_commit_raises(tmp_path: Path
     target_dir = tmp_path / "lib"
     fake_cpp = tmp_path / "zerotts.cpp"
     fake_cpp.write_bytes(b"// fake")
-    fake_base = tmp_path / "ZEROTTS_BASE_COMMIT"
+    fake_base = tmp_path / "ZEROTTS_COMMIT"
     fake_base.write_text("0000000000000000000000000000000000000000\n", encoding="utf-8")
 
     with (
         patch("tools.build_zerotts._checkout_repo"),
         patch("tools.build_zerotts.LOCAL_ZEROTTS_SOURCE", fake_cpp),
-        patch("tools.build_zerotts.LOCAL_ZEROTTS_BASE_COMMIT", fake_base),
+        patch("tools.build_zerotts.LOCAL_ZEROTTS_COMMIT", fake_base),
         patch("tools.build_zerotts._is_toolchain_variant_supported", return_value=True),
         patch("platform.machine", return_value="x86_64"),
         pytest.raises(RuntimeError, match="does not match requested commit"),

@@ -62,7 +62,7 @@ from wyoming_vietnamese.cpu import resolve_cpu_threads
 from wyoming_vietnamese.protocol import ByteBudget, ConnectionLimiter
 from wyoming_vietnamese.resources import DeviceResources, DeviceTier
 from wyoming_vietnamese.stt import get_stt_info
-from wyoming_vietnamese.stt_model import GIPFORMER_MODEL
+from wyoming_vietnamese.stt_model import get_stt_model
 from wyoming_vietnamese.tts import get_tts_info
 from wyoming_vietnamese.tts_model import (
     DEFAULT_NGHITTS_VOICE,
@@ -1487,10 +1487,12 @@ def test_main_handles_terminal_failures(
         assert exit_error.value.code == 1
 
 
-async def test_run_server_starts_gipformer_stt_engine(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("engine", [SttEngine.GIPFORMER, SttEngine.TINYASR])
+async def test_run_server_starts_selected_stt_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: SttEngine
 ) -> None:
-    """Test run server starts combined service with Gipformer STT engine."""
+    """Test startup uses the selected engine for download, inference and discovery."""
+    model = get_stt_model(engine)
     server = FakeServer()
     tts = ClosableTTS()
     warm_up_stt_mock = Mock()
@@ -1523,7 +1525,7 @@ async def test_run_server_starts_gipformer_stt_engine(
             "WYOMING_PORT": "10300",
             "CACHE_DIR": str(tmp_path / "cache"),
             "DOWNLOAD_DIR": str(tmp_path / "models"),
-            "STT_ENGINE": "gipformer",
+            "STT_ENGINE": engine.upper(),
         }
     )
     await run_server(config, stop_event)
@@ -1534,15 +1536,16 @@ async def test_run_server_starts_gipformer_stt_engine(
         tts_voices=config.tts_voices,
         offline=False,
         tts_engine=TtsEngine.NGHITTS,
-        stt_engine=SttEngine.GIPFORMER,
+        stt_engine=engine,
     )
     init_stt_mock.assert_called_once_with(
         tmp_path / STT_DIR,
         resolve_cpu_threads(0),
+        model=model,
     )
     warm_up_stt_mock.assert_called_once()
     get_stt_info_mock.assert_called_once_with(
-        GIPFORMER_MODEL.repo,
-        GIPFORMER_MODEL.revision,
-        description=GIPFORMER_MODEL.description,
+        model.repo,
+        model.revision,
+        description=model.description,
     )

@@ -1,4 +1,4 @@
-"""Checksum-pinned Sherpa-ONNX speech-to-text model supported by the service.
+"""Checksum-pinned speech-to-text models supported by the service.
 
 The model is part of the service definition rather than a deployment setting, exactly
 like the NghiTTS voice catalogue. Pinning the repository, its commit, and every file's
@@ -102,15 +102,60 @@ GIPFORMER_MODEL = SttModelSpec(
     description="Gipformer 1.5 68M RNNT STT model",
 )
 
-STT_MODELS: dict[str, SttModelSpec] = {
+
+@dataclass(frozen=True, slots=True)
+class TinyAsrArtifact(SttArtifact):
+    """Pin both the downloaded gzip and the file read by the native runtime."""
+
+    unpacked_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class TinyAsrSpec:
+    """Vietnamese recognizer and VAD with an embedded vocabulary."""
+
+    repo: str
+    revision: str
+    artifacts: tuple[TinyAsrArtifact, TinyAsrArtifact]
+    description: str = "TinyASR Vietnamese INT4"
+
+    @property
+    def allow_patterns(self) -> tuple[str, ...]:
+        """Download only Vietnamese and Silero VAD."""
+        return tuple(artifact.remote_name for artifact in self.artifacts)
+
+
+TINYASR_MODEL = TinyAsrSpec(
+    repo="TelegramMessenger/TinyASR",
+    revision="0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+    artifacts=(
+        TinyAsrArtifact(
+            "models/vi.tzf.gz",
+            "vi.tzf",
+            "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe",
+            "6c4f2ad58ad6444bae8c636c98d0ed6ef8305f266bac5769d948dcb366ade31f",
+        ),
+        TinyAsrArtifact(
+            "models/silero_vad.onnx.gz",
+            "silero_vad.onnx",
+            "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+            "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+        ),
+    ),
+)
+
+type AnySttModel = SttModelSpec | TinyAsrSpec
+
+STT_MODELS: dict[str, AnySttModel] = {
     SttEngine.ZIPFORMER: ZIPFORMER_MODEL,
     SttEngine.GIPFORMER: GIPFORMER_MODEL,
+    SttEngine.TINYASR: TINYASR_MODEL,
 }
 
 DEFAULT_STT_MODEL = ZIPFORMER_MODEL
 
 
-def get_stt_model(engine: str = DEFAULT_STT_ENGINE) -> SttModelSpec:
+def get_stt_model(engine: str = DEFAULT_STT_ENGINE) -> AnySttModel:
     """Resolve one supported STT model specification or report the available choices."""
     try:
         return STT_MODELS[engine.strip().lower()]

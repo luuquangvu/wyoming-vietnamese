@@ -8,7 +8,7 @@ services:
       - "10300:10300" # Shared STT/TTS Wyoming port
     environment:
       WYOMING_PORT: 10300
-      STT_ENGINE: "zipformer" # "zipformer" (Zipformer 30M RNNT) or "gipformer" (Gipformer 1.5 68M RNNT)
+      STT_ENGINE: "zipformer" # zipformer, gipformer, tinyasr
       TTS_ENGINE: "nghitts" # "nghitts" (NghiTTS / VITS) or "zerotts" (ZeroTTS / GGUF)
       # ZEROTTS_QUALITY: "auto" # Benchmark and cache the result, or set ultra, high, balanced, medium, low
       # Compatible TTS_VOICE examples by engine (first voice is default):

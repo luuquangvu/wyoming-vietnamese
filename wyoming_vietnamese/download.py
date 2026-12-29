@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import gzip
 import json
 import logging
 import os
@@ -47,7 +48,7 @@ from .gguf_converter import (
     is_pinned_q8_tensor,
     quantize_row_q8_0_to_q4_0,
 )
-from .stt_model import DEFAULT_STT_MODEL, SttArtifact, SttModelSpec, get_stt_model
+from .stt_model import DEFAULT_STT_MODEL, AnySttModel, SttArtifact, TinyAsrSpec, get_stt_model
 from .tts import validate_tts_voices_for_engine
 from .tts_model import (
     ZEROTTS_BASE_MODEL,
@@ -193,7 +194,7 @@ def download_models(
         tts_voices: Voices whose assets are required for startup.
         offline: Require every model artifact to be available from local caches.
         tts_engine: Select the NghiTTS or ZeroTTS model source and layout.
-        stt_engine: Select the Zipformer or Gipformer speech-to-text model.
+        stt_engine: Select the speech-to-text model.
         zerotts_quant: Optional quantization type or GGUF filename override for ZeroTTS.
 
     Returns:
@@ -859,8 +860,13 @@ def _record_stt_tokens(dest_dir: Path, tokenizer_sha256: str, tokens_path: Path)
         temporary_path.unlink(missing_ok=True)
 
 
-def _stt_layout_ready(dest_dir: Path, stt_model: SttModelSpec) -> bool:
+def _stt_layout_ready(dest_dir: Path, stt_model: AnySttModel) -> bool:
     """Return whether the structured STT destination already holds verified files."""
+    if isinstance(stt_model, TinyAsrSpec):
+        return all(
+            _is_verified_file(dest_dir / item.local_name, item.unpacked_sha256)
+            for item in stt_model.artifacts
+        )
     tokens_path = dest_dir / "tokens.txt"
     marker_path = _stt_tokens_marker_path(dest_dir)
     if not tokens_path.is_file() or not marker_path.is_file():
@@ -884,7 +890,7 @@ def _stt_layout_ready(dest_dir: Path, stt_model: SttModelSpec) -> bool:
 def _structure_stt_files(
     snapshot_path: Path,
     dest_dir: Path,
-    stt_model: SttModelSpec | None = None,
+    stt_model: AnySttModel | None = None,
 ) -> list[Path]:
     """Verify every pinned STT artifact and expose stable local filenames."""
     model = DEFAULT_STT_MODEL if stt_model is None else stt_model
@@ -894,6 +900,21 @@ def _structure_stt_files(
     }
 
     copied_paths: list[Path] = []
+    if isinstance(model, TinyAsrSpec):
+        for item in model.artifacts:
+            destination = dest_dir / item.local_name
+            temporary = dest_dir / f".{item.local_name}.{os.getpid()}.tmp"
+            try:
+                with gzip.open(sources[item.remote_name], "rb") as src, temporary.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                if not _is_verified_file(temporary, item.unpacked_sha256):
+                    raise RuntimeError(f"Invalid unpacked SHA-256 for {item.remote_name}")
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+            copied_paths.append(destination)
+        return copied_paths
+
     for artifact in model.graphs:
         destination = dest_dir / artifact.local_name
         _copy_or_link(sources[artifact.remote_name], destination)

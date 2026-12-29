@@ -172,10 +172,10 @@ def _get_required_text(environ: Mapping[str, str], name: str, default: str) -> s
 
 
 def _get_stt_engine(environ: Mapping[str, str]) -> str:
-    """Read and validate the STT engine (zipformer or gipformer)."""
+    """Read and validate the STT engine."""
     raw_engine = environ.get("STT_ENGINE", DEFAULT_STT_ENGINE).strip().lower()
-    if raw_engine not in (SttEngine.ZIPFORMER, SttEngine.GIPFORMER):
-        raise ValueError(f"STT_ENGINE must be one of: {SttEngine.ZIPFORMER}, {SttEngine.GIPFORMER}")
+    if raw_engine not in SttEngine:
+        raise ValueError(f"STT_ENGINE must be one of: {', '.join(SttEngine)}")
     return raw_engine
 
 

@@ -39,7 +39,7 @@ from wyoming_vietnamese.const import (
 from wyoming_vietnamese.stt_model import (
     DEFAULT_STT_MODEL,
     STT_MODELS,
-    SttModelSpec,
+    AnySttModel,
 )
 from wyoming_vietnamese.tts_model import (
     CODEC_ENCODER,
@@ -55,11 +55,37 @@ from wyoming_vietnamese.tts_model import (
 
 _USER_AGENT: Final = "wyoming-vietnamese-model-check/1.0"
 _DEFAULT_TIMEOUT_SECONDS: Final = 60
+_TINYASR_COMMIT: Final = Path(__file__).resolve().parent / "src" / "TINYASR_COMMIT"
+_TINYASR_REF_URL: Final = "https://api.github.com/repos/dkaraush/tinyasr/git/ref/heads/main"
 _HASH_WORKERS: Final = 4
 _HF_API_BASE_URL: Final = HUGGINGFACE_API_MODELS_URL
 _NGHITTS_MODEL_BASE_URL: Final = _NGHITTS_MODEL_BASE_URL_SOURCE.rstrip("/")
 _MAX_JSON_RESPONSE_BYTES: Final = 4 * 1024 * 1024
 _SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+_GIT_COMMIT_PATTERN: Final = re.compile(r"[0-9a-f]{40}")
+_REPO_PATTERN: Final = re.compile(r"""repo\s*=\s*["'](?P<repo>[^"']+)["']""")
+_PIN_VALUE: Final = r"""["'](?P<value>[^"']+)["']"""
+_HF_REVISION_PIN: Final = re.compile(_REPO_PATTERN.pattern + r"\s*,\s*revision\s*=\s*" + _PIN_VALUE)
+_ZEROTTS_REVISION_PIN: Final = re.compile(
+    r"repo\s*=\s*ZEROTTS_REPO_ID\s*,\s*revision\s*=\s*" + _PIN_VALUE
+)
+_CODEC_PIN: Final = re.compile(
+    r"""ZEROTTS_CODEC_INT8_SHA256\s*=\s*["'](?P<value>[0-9a-fA-F]{64})["']"""
+)
+_STT_PIN: Final = re.compile(
+    r"""SttArtifact\(\s*["'](?P<file>[^"']+)["']\s*,\s*["'][^"']*["']\s*,\s*""" + _PIN_VALUE
+)
+_FILE_EXPR: Final = r"""(?:ZeroTtsFile\.\w+|f?["'][^"']*["'])"""
+_ZEROTTS_PIN: Final = re.compile(
+    rf"ZeroTtsArtifact\(\s*(?P<file>{_FILE_EXPR})\s*,\s*{_FILE_EXPR}\s*,\s*" + _PIN_VALUE
+)
+_VOICE_ARGS: Final = r"""\(\s*["'](?P<key>[^"']+)["']\s*,\s*["'](?P<name>[^"']*)["']\s*,\s*"""
+_NGHITTS_VOICE_PIN: Final = re.compile(
+    r"\b(?P<func>_voice|_south_voice)" + _VOICE_ARGS + _PIN_VALUE
+)
+_ZEROTTS_VOICE_PIN: Final = re.compile(
+    r"\b_zerotts_voice" + _VOICE_ARGS + r"""(?:["'][^"']*["']\s*,\s*)+""" + _PIN_VALUE
+)
 _NGHITTS_CONFIG_PIN_PATTERN: Final = re.compile(
     r"(?P<const_name>_NGHITTS_(?:COMMON|SOUTH)_CONFIG_SHA256)\s*=\s*"
     r"""["'](?P<digest>[^"']+)["']"""
@@ -275,12 +301,26 @@ class ZeroTtsComparison:
 
 
 @dataclass(frozen=True, slots=True)
+class RuntimeComparison:
+    """Compare the native source pin separately from the Hugging Face weights."""
+
+    local_revision: str
+    remote_revision: str
+
+    @property
+    def needs_update(self) -> bool:
+        """Flag upstream changes for review without automatically building new code."""
+        return self.local_revision != self.remote_revision
+
+
+@dataclass(frozen=True, slots=True)
 class ComparisonReport:
     """Hold the complete remote-versus-local comparison result."""
 
     tts: TtsComparison
     stt: SttComparison
     zerotts: ZeroTtsComparison
+    tinyasr_runtime: RuntimeComparison | None = None
 
     @property
     def nghitts(self) -> TtsComparison:
@@ -290,7 +330,12 @@ class ComparisonReport:
     @property
     def needs_update(self) -> bool:
         """Return whether any local model definition needs review."""
-        return self.tts.needs_update or self.stt.needs_update or self.zerotts.needs_update
+        return (
+            self.tts.needs_update
+            or self.stt.needs_update
+            or self.zerotts.needs_update
+            or (self.tinyasr_runtime is not None and self.tinyasr_runtime.needs_update)
+        )
 
 
 class _JsonResponseList(list[object]):
@@ -664,19 +709,19 @@ def _remote_hf_tree_entries(repo: str, revision: str, timeout: int) -> dict[str,
     return entries
 
 
-def _remote_stt_revision(timeout: int, spec: SttModelSpec = DEFAULT_STT_MODEL) -> str:
+def _remote_stt_revision(timeout: int, spec: AnySttModel = DEFAULT_STT_MODEL) -> str:
     """Read the current Hugging Face repository revision for STT."""
     return _remote_hf_revision(spec.repo, timeout)
 
 
 def _remote_stt_artifacts(
-    revision: str, timeout: int, spec: SttModelSpec = DEFAULT_STT_MODEL
+    revision: str, timeout: int, spec: AnySttModel = DEFAULT_STT_MODEL
 ) -> dict[str, str | None]:
     """Read remote SHA-256 digests for the pinned STT file names."""
     return _remote_hf_tree_entries(spec.repo, revision, timeout)
 
 
-def _compare_stt_model(spec: SttModelSpec, engine: str, timeout: int) -> SttModelComparison:
+def _compare_stt_model(spec: AnySttModel, engine: str, timeout: int) -> SttModelComparison:
     """Compare one pinned STT model with the current Hugging Face head."""
     remote_revision = _remote_stt_revision(timeout, spec)
     remote_artifacts = _remote_stt_artifacts(remote_revision, timeout, spec)
@@ -883,6 +928,19 @@ def _compare_zerotts(
     )
 
 
+def _compare_tinyasr_runtime(timeout: int) -> RuntimeComparison:
+    """Check the exact Git pin consumed by build_tinyasr.sh against upstream main."""
+    local = _TINYASR_COMMIT.read_text(encoding="utf-8").strip()
+    if not _GIT_COMMIT_PATTERN.fullmatch(local):
+        raise ModelCheckError(f"Invalid TinyASR commit in {_TINYASR_COMMIT}")
+    response = _request_json(_TINYASR_REF_URL, timeout)
+    ref = response.get("object") if isinstance(response, dict) else None
+    remote = ref.get("sha") if isinstance(ref, dict) and ref.get("type") == "commit" else None
+    if not isinstance(remote, str) or not _GIT_COMMIT_PATTERN.fullmatch(remote):
+        raise ModelCheckError("Invalid TinyASR GitHub branch reference")
+    return RuntimeComparison(local, remote)
+
+
 def compare_models(
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     *,
@@ -906,6 +964,7 @@ def compare_models(
                 _compare_encoder(CODEC_ENCODER, "codec_encoder", timeout, hash_artifacts=hash_tts),
             ),
         ),
+        tinyasr_runtime=_compare_tinyasr_runtime(timeout),
     )
 
 
@@ -988,11 +1047,23 @@ def _print_stt_report(stt: SttComparison) -> None:
         _print_hf_model(model)
 
 
+def _print_runtime(runtime: RuntimeComparison) -> None:
+    """Show the native runtime pin and how to review a pending change."""
+    status = "CHANGED" if runtime.needs_update else "MATCH"
+    print(
+        f"TinyASR runtime {status}: local={runtime.local_revision} remote={runtime.remote_revision}"
+    )
+    if runtime.needs_update:
+        print("Review the C API and update tools/src/TINYASR_COMMIT manually.")
+
+
 def _print_report(report: ComparisonReport) -> None:
     """Print a concise human-readable model comparison."""
     _print_tts_report(report.tts)
     _print_zerotts_report(report.zerotts)
     _print_stt_report(report.stt)
+    if report.tinyasr_runtime is not None:
+        _print_runtime(report.tinyasr_runtime)
     print("RESULT: UPDATE_REQUIRED" if report.needs_update else "RESULT: UP_TO_DATE")
 
 
@@ -1022,8 +1093,16 @@ def _hf_model_to_dict(model: HfModelComparison) -> dict[str, object]:
 
 def _report_to_dict(report: ComparisonReport) -> dict[str, object]:
     """Serialize a comparison report for machine-readable output."""
+    runtime = report.tinyasr_runtime
     return {
         "needs_update": report.needs_update,
+        "tinyasr_runtime": {
+            "local_revision": runtime.local_revision,
+            "remote_revision": runtime.remote_revision,
+            "needs_update": runtime.needs_update,
+        }
+        if runtime is not None
+        else None,
         "tts": {
             "remote_names": report.tts.remote_names,
             "local_names": report.tts.local_names,
@@ -1077,61 +1156,28 @@ def _report_to_dict(report: ComparisonReport) -> dict[str, object]:
 
 
 def _find_exact_match(
-    pattern: str | re.Pattern[str],
-    content: str,
+    candidates: Iterable[re.Match[str]],
     error_desc: str,
-    *,
-    flags: int = 0,
 ) -> re.Match[str] | None:
-    """Find exactly one regex match in content, failing if ambiguous matches exist.
-
-    Args:
-        pattern: Regular expression pattern to search for.
-        content: Source text to search.
-        error_desc: Human-readable description of the target pin for error messages.
-        flags: Regular expression flags.
-
-    Returns:
-        The matched object, or None if no match is found.
-
-    Raises:
-        ModelCheckError: If multiple matches are found for the pattern.
-    """
-    compiled = re.compile(pattern, flags=flags) if isinstance(pattern, str) else pattern
-    matches = list(compiled.finditer(content))
+    """Reject ambiguous declarations before changing any source text."""
+    matches = list(candidates)
     if len(matches) > 1:
         raise ModelCheckError(f"Ambiguous matches found while updating {error_desc}")
     return matches[0] if matches else None
 
 
 def _replace_exact_match(
-    pattern: str | re.Pattern[str],
+    candidates: Iterable[re.Match[str]],
     replacement: str,
     content: str,
     error_desc: str,
-    *,
-    flags: int = 0,
 ) -> tuple[str, int]:
-    """Replace exactly one regex match in content, failing if ambiguous matches exist.
-
-    Args:
-        pattern: Regular expression pattern to search for.
-        replacement: String to replace the match with.
-        content: Source text to perform replacement in.
-        error_desc: Human-readable description of the target pin for error messages.
-        flags: Regular expression flags.
-
-    Returns:
-        A tuple of (updated_content, match_count) where match_count is 0 or 1.
-
-    Raises:
-        ModelCheckError: If multiple matches are found for the pattern.
-    """
-    compiled = re.compile(pattern, flags=flags) if isinstance(pattern, str) else pattern
-    match = _find_exact_match(compiled, content, error_desc, flags=flags)
+    """Replace only the captured pin, preserving quotes and formatting."""
+    match = _find_exact_match(candidates, error_desc)
     if match is None:
         return content, 0
-    return compiled.sub(replacement, content, count=1), 1
+    start, end = match.span("value")
+    return content[:start] + replacement + content[end:], 1
 
 
 def _update_hf_revisions_in_content(
@@ -1152,13 +1198,9 @@ def _update_hf_revisions_in_content(
                 f"Cannot update revision for {label} model '{model.engine}' ({model.repo}): "
                 f"unresolved artifacts: {names}"
             )
-        pattern = (
-            rf'(repo\s*=\s*["\']{re.escape(model.repo)}["\']\s*,\s*'
-            r'revision\s*=\s*)["\'][^"\']+["\']'
-        )
         new_content, count = _replace_exact_match(
-            pattern,
-            rf'\g<1>"{model.remote_revision}"',
+            (m for m in _HF_REVISION_PIN.finditer(content) if m["repo"] == model.repo),
+            model.remote_revision,
             content,
             f"revision pin for {label} model '{model.engine}' ({model.repo})",
         )
@@ -1182,6 +1224,8 @@ def _update_one_stt_artifact(
     changes: list[str],
 ) -> str:
     """Update one STT artifact digest targeted by model repo and artifact name."""
+    if model.engine == "tinyasr" and art.status == "CHANGED":
+        raise ModelCheckError("Update TinyASR gzip and unpacked SHA-256 pins together manually")
     if not (
         art.status == "CHANGED"
         and art.local_sha256
@@ -1190,17 +1234,21 @@ def _update_one_stt_artifact(
     ):
         return content
 
-    pattern = (
-        rf'(repo\s*=\s*["\']{re.escape(model.repo)}["\'](?:(?!repo\s*=).)*?'
-        rf'SttArtifact\(\s*["\']{re.escape(art.remote_name)}["\']\s*,\s*["\'][^"\']*?["\']\s*,\s*)'
-        rf'["\']{re.escape(art.local_sha256)}["\']'
-    )
+    repos = list(_REPO_PATTERN.finditer(content))
+    pins = [
+        pin
+        for i, repo in enumerate(repos)
+        if repo["repo"] == model.repo
+        for pin in _STT_PIN.finditer(
+            content, repo.end(), repos[i + 1].start() if i + 1 < len(repos) else len(content)
+        )
+        if pin["file"] == art.remote_name and pin["value"] == art.local_sha256
+    ]
     new_content, count = _replace_exact_match(
-        pattern,
-        rf'\g<1>"{art.remote_sha256}"',
+        pins,
+        art.remote_sha256,
         content,
         f"STT artifact '{art.remote_name}' in model '{model.engine}'",
-        flags=re.DOTALL,
     )
     if count == 0:
         raise ModelCheckError(
@@ -1310,17 +1358,15 @@ def _plan_stt_model_updates(stt_path: Path, stt: SttComparison) -> tuple[str, st
     return (original, content, changes) if changes else (original, original, [])
 
 
-def _zerotts_artifact_identifier_patterns(remote_name: str) -> list[str]:
-    """Return regex patterns matching source code identifiers for a ZeroTTS artifact."""
-    patterns = [rf'["\']{re.escape(remote_name)}["\']']
+def _zerotts_artifact_name(expression: str) -> str:
+    """Resolve a literal or a ZeroTtsFile reference without evaluating source code."""
+    name = expression.removeprefix("f").strip("\"'")
     for member in ZeroTtsFile:
-        if remote_name == member.value:
-            patterns.append(rf"ZeroTtsFile\.{member.name}")
-        elif remote_name == f"gguf/{member.value}":
-            patterns.append(rf'f?["\']gguf/\{{ZeroTtsFile\.{member.name}\}}["\']')
-        elif remote_name == f"onnx/codec/{member.value}":
-            patterns.append(rf'f?["\']onnx/codec/\{{ZeroTtsFile\.{member.name}\}}["\']')
-    return patterns
+        if expression == f"ZeroTtsFile.{member.name}":
+            return member.value
+        if name.endswith(f"{{ZeroTtsFile.{member.name}}}"):
+            return name.partition("{")[0] + member.value
+    return name
 
 
 def _update_one_zerotts_artifact(
@@ -1338,10 +1384,9 @@ def _update_one_zerotts_artifact(
         return content
 
     if art.remote_name in _ZEROTTS_LOCAL_ARTIFACT_NAMES:
-        pattern = r'(ZEROTTS_CODEC_INT8_SHA256\s*=\s*)["\'][0-9a-fA-F]{64}["\']'
         new_content, count = _replace_exact_match(
-            pattern,
-            rf'\g<1>"{art.remote_sha256}"',
+            _CODEC_PIN.finditer(content),
+            art.remote_sha256,
             content,
             f"ZeroTTS local codec pin '{art.remote_name}'",
         )
@@ -1356,32 +1401,17 @@ def _update_one_zerotts_artifact(
             return new_content
         return content
 
-    ident_pattern = "|".join(_zerotts_artifact_identifier_patterns(art.remote_name))
-    pattern = (
-        rf"((?:ZeroTtsArtifact\(\s*)?(?:{ident_pattern})\s*,\s*"
-        rf'(?:ZeroTtsFile\.[A-Za-z0-9_]+|f?["\'][^"\']*?["\'])\s*,\s*)'
-        rf'["\']{re.escape(art.local_sha256)}["\']'
-    )
     new_content, count = _replace_exact_match(
-        pattern,
-        rf'\g<1>"{art.remote_sha256}"',
+        (
+            pin
+            for pin in _ZEROTTS_PIN.finditer(content)
+            if pin["value"] == art.local_sha256
+            and _zerotts_artifact_name(pin["file"]) == art.remote_name
+        ),
+        art.remote_sha256,
         content,
         f"ZeroTTS core artifact pin '{art.remote_name}'",
-        flags=re.DOTALL,
     )
-    if count == 0:
-        fallback = (
-            rf"(ZEROTTS_MODEL\s*=\s*ZeroTtsModelSpec\((?:(?!ZeroTtsModelSpec).)*?"
-            rf"(?:{ident_pattern})(?:(?!ZeroTtsModelSpec).)*?)"
-            rf'["\']{re.escape(art.local_sha256)}["\']'
-        )
-        new_content, count = _replace_exact_match(
-            fallback,
-            rf'\g<1>"{art.remote_sha256}"',
-            content,
-            f"ZeroTTS core artifact pin '{art.remote_name}'",
-            flags=re.DOTALL,
-        )
     if count == 0:
         raise ModelCheckError(f"Failed to update ZeroTTS core artifact pin for '{art.remote_name}'")
     if new_content != content:
@@ -1401,6 +1431,17 @@ def _update_zerotts_artifacts_in_content(
     return content
 
 
+def _voice_pins(
+    pattern: re.Pattern[str], content: str, voice: VoiceComparison, digest: str | None = None
+) -> list[re.Match[str]]:
+    """Prefer the voice identifier, falling back to the display name."""
+    pins = [m for m in pattern.finditer(content) if digest is None or m["value"] == digest]
+    keyed = [m for m in pins if m["key"] == (voice.voice_id or voice.name)]
+    if keyed or not voice.name or (digest is not None and not voice.voice_id):
+        return keyed
+    return [m for m in pins if m["name"] == voice.name]
+
+
 def _update_one_zerotts_voice(
     content: str,
     voice: VoiceComparison,
@@ -1416,31 +1457,12 @@ def _update_one_zerotts_voice(
             and _SHA256_PATTERN.match(art.remote_sha256)
         ):
             continue
-        pattern = (
-            rf'(_zerotts_voice\(\s*["\']{re.escape(voice_key)}["\']'
-            rf'(?:\s*,\s*["\'][^"\']*?["\'])+\s*,\s*)'
-            rf'["\']{re.escape(art.local_sha256)}["\']'
-        )
         new_content, count = _replace_exact_match(
-            pattern,
-            rf'\g<1>"{art.remote_sha256}"',
+            _voice_pins(_ZEROTTS_VOICE_PIN, content, voice, art.local_sha256),
+            art.remote_sha256,
             content,
             f"ZeroTTS voice pin for '{voice.name}' ({voice_key})",
-            flags=re.DOTALL,
         )
-        if count == 0 and voice.voice_id and voice.name:
-            fallback = (
-                rf'(_zerotts_voice\(\s*["\'][^"\']*?["\']\s*,\s*["\']{re.escape(voice.name)}["\']'
-                rf'(?:\s*,\s*["\'][^"\']*?["\'])+\s*,\s*)'
-                rf'["\']{re.escape(art.local_sha256)}["\']'
-            )
-            new_content, count = _replace_exact_match(
-                fallback,
-                rf'\g<1>"{art.remote_sha256}"',
-                content,
-                f"ZeroTTS voice pin for '{voice.name}' ({voice_key})",
-                flags=re.DOTALL,
-            )
         if count == 0:
             raise ModelCheckError(
                 f"Failed to update ZeroTTS voice pin for '{voice.name}' ({voice_key})"
@@ -1469,23 +1491,13 @@ def _nghitts_voice_config_constant(
     content: str, voice: VoiceComparison, voice_key: str
 ) -> str | None:
     """Return the shared config constant referenced by one voice declaration."""
-    patterns = (
-        rf'\b(?P<func>_voice|_south_voice)\(\s*["\']{re.escape(voice_key)}["\']',
-        (
-            rf'\b(?P<func>_voice|_south_voice)\(\s*["\'][^"\']*?["\']\s*,\s*'
-            rf'["\']{re.escape(voice.name)}["\']'
-        ),
-    )
-    for pattern in patterns:
-        matches = list(re.finditer(pattern, content))
-        if len(matches) > 1:
-            raise ModelCheckError(
-                f"Ambiguous matches found while resolving NghiTTS config constant for "
-                f"'{voice.name}' ({voice_key})"
-            )
-        if matches:
-            return _NGHITTS_CONFIG_CONSTANT_BY_DECLARATION[matches[0]["func"]]
-    return None
+    matches = _voice_pins(_NGHITTS_VOICE_PIN, content, voice)
+    if len(matches) > 1:
+        raise ModelCheckError(
+            f"Ambiguous matches found while resolving NghiTTS config constant for "
+            f"'{voice.name}' ({voice_key})"
+        )
+    return _NGHITTS_CONFIG_CONSTANT_BY_DECLARATION[matches[0]["func"]] if matches else None
 
 
 def _update_nghitts_config_pin(
@@ -1553,31 +1565,12 @@ def _update_one_nghitts_voice(
         local_sha = art.local_sha256
         remote_sha = art.remote_sha256
 
-        pattern = (
-            rf'((?:_voice|_south_voice)\(\s*["\']{re.escape(voice_key)}["\']'
-            rf'(?:\s*,\s*["\'][^"\']*?["\'])+\s*,\s*)'
-            rf'["\']{re.escape(local_sha)}["\']'
-        )
         new_content, count = _replace_exact_match(
-            pattern,
-            rf'\g<1>"{remote_sha}"',
+            _voice_pins(_NGHITTS_VOICE_PIN, content, voice, local_sha),
+            remote_sha,
             content,
             f"NghiTTS voice pin for '{voice.name}' ({voice_key})",
-            flags=re.DOTALL,
         )
-        if count == 0 and voice.voice_id and voice.name:
-            fallback = (
-                rf'((?:_voice|_south_voice)\(\s*["\'][^"\']*?["\']\s*,\s*'
-                rf'["\']{re.escape(voice.name)}["\']\s*,\s*)'
-                rf'["\']{re.escape(local_sha)}["\']'
-            )
-            new_content, count = _replace_exact_match(
-                fallback,
-                rf'\g<1>"{remote_sha}"',
-                content,
-                f"NghiTTS voice pin for '{voice.name}' ({voice_key})",
-                flags=re.DOTALL,
-            )
         if count == 0:
             content, success = _update_nghitts_config_pin(
                 content,
@@ -1681,16 +1674,18 @@ def _plan_tts_model_updates(
         if unresolved:
             names = ", ".join(dict.fromkeys(unresolved))
             raise ModelCheckError(f"Cannot update ZeroTTS revision: unresolved artifacts: {names}")
-        pattern = r'(repo\s*=\s*ZEROTTS_REPO_ID\s*,\s*revision\s*=\s*["\'])([^"\']+)(["\'])'
-        match = _find_exact_match(pattern, content, f"ZeroTTS revision pin in {tts_path.name}")
+        match = _find_exact_match(
+            _ZEROTTS_REVISION_PIN.finditer(content), f"ZeroTTS revision pin in {tts_path.name}"
+        )
         if match is None:
             raise ModelCheckError(
                 f"Failed to update ZeroTTS revision pin to '{zerotts.remote_revision}' "
                 f"in {tts_path.name}"
             )
-        old_revision = match.group(2)
+        old_revision = match["value"]
         if old_revision != zerotts.remote_revision:
-            content = content[: match.start(2)] + zerotts.remote_revision + content[match.end(2) :]
+            start, end = match.span("value")
+            content = content[:start] + zerotts.remote_revision + content[end:]
             changes.append(f"ZeroTTS revision: {old_revision} -> {zerotts.remote_revision}")
 
     content = _update_encoder_pins(content, zerotts.encoders, changes)
@@ -1876,6 +1871,8 @@ def _handle_update_result(report: ComparisonReport, json_output: bool) -> None:
             print(f"  {change}")
     else:
         print("All model pins are already up to date.")
+    if report.tinyasr_runtime is not None and report.tinyasr_runtime.needs_update:
+        _print_runtime(report.tinyasr_runtime)
     if has_voice_review:
         print("NOTE: Voice additions or removals require manual review.")
 

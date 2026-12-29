@@ -10,6 +10,7 @@ HUGGINGFACE_BASE_URL = "https://huggingface.co"
 HUGGINGFACE_API_MODELS_URL = f"{HUGGINGFACE_BASE_URL}/api/models"
 
 SHERPA_ONNX_REPO_URL = "https://github.com/k2-fsa/sherpa-onnx"
+TINYASR_REPO_URL = "https://github.com/dkaraush/tinyasr"
 SHERPA_CPU_CONFIG = Path(__file__).resolve().parent / "assets" / "sherpa-cpu.conf"
 NGHITTS_REPO_URL = "https://github.com/nghimestudio/nghitts"
 ZEROTTS_REPO_URL = "https://github.com/zeroweight-ai/ZeroTTS"
@@ -37,6 +38,7 @@ class SttEngine(StrEnum):
 
     ZIPFORMER = "zipformer"
     GIPFORMER = "gipformer"
+    TINYASR = "tinyasr"
 
 
 DEFAULT_STT_ENGINE = SttEngine.ZIPFORMER
@@ -47,6 +49,7 @@ class SttProvider(StrEnum):
 
     ZIPFORMER = "Zipformer"
     GIPFORMER = "Gipformer"
+    TINYASR = "TinyASR"
 
 
 class TtsEngine(StrEnum):
